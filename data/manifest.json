@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "generated_utc": "2026-12-24T15:12:35Z",
+  "sources": {
+    "bsee_ogora_schema": "https://www.data.bsee.gov/Main/HtmlPage.aspx?page=ogora",
+    "bsee_ogora_years": "2016-2025",
+    "fred_mhhngsp": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=MHHNGSP",
+    "fred_mcoilwtico": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=MCOILWTICO"
+  },
+  "files": {
+    "data/arps_input.bin": {
+      "sha256": "698a9eac76e4140c886eae1fd4bdf8cdaaa0d52d2f0b2adc8d4ec8ff38756a9e",
+      "bytes": 2546528
+    },
+    "data/bsee_ogora_gas_wells.csv.gz": {
+      "sha256": "e1bd422ecf0cffc3120a237931904bc02febab653c5443ada22a9dcfc4eeeea3",
+      "bytes": 2395240
+    },
+    "data/wells_meta.json": {
+      "sha256": "5cd371644356336ca01618397d6464fe10eb51e88ee51a5c4b1a00aa3837d478",
+      "bytes": 1235353
+    },
+    "data/price_response_series.json": {
+      "sha256": "aea24a2079726107c0764cfaddfe6c50310344fb70e872c12e14f9369ed7a902",
+      "bytes": 33188
+    },
+    "data/fred_mhhngsp.csv": {
+      "sha256": "34cdab79ba94379851333e695d783bc786fdc6fc166651ca7af3f12ade902bea",
+      "bytes": 5777
+    },
+    "data/fred_mcoilwtico.csv": {
+      "sha256": "af337e7ccdbfac34dc100f2d13e9b9af38635c30d00cf159758a20204bf293f5",
+      "bytes": 8407
+    }
+  },
+  "upstream_raw_archives": {
+    "data/raw/ogora2016delimit.zip": {
+      "url": "https://www.data.bsee.gov/Production/Files/ogora2016delimit.zip",
+      "sha256": "91531e0e6a48b128484eb9c85c61798ba74846e166d85429c0115134a8796ff3",
+      "bytes": 2548522
+    },
+    "data/raw/ogora2017delimit.zip": {
+      "url": "https://www.data.bsee.gov/Production/Files/ogora2017delimit.zip",
+      "sha256": "f3b8b611d20c3a028b6b9fccb5b4fdbc69b7fe730944395a2ba34c79563d14d9",
+      "bytes": 2436367
+    },
+    "data/raw/ogora2018delimit.zip": {
+      "url": "https://www.data.bsee.gov/Production/Files/ogora2018delimit.zip",
+      "sha256": "dd8740ac6e5958cf5400ad98af70190632087c799e5906fba5fbb4904db5f662",
+      "bytes": 2367276
+    },
+    "data/raw/ogora2019delimit.zip": {
+      "url": "https://www.data.bsee.gov/Production/Files/ogora2019delimit.zip",
+      "sha256": "c3bcb3966328afbe6e819ab38d80628ede7a7cf935c31f7be62d59091ece8631",
+      "bytes": 2287597
+    },
+    "data/raw/ogora2020delimit.zip": {
+      "url": "https://www.data.bsee.gov/Production/Files/ogora2020delimit.zip",
+      "sha256": "257b8042ea234bab58894efba25fc43c71eec7178c792c6cd867c92008dd9682",
+      "bytes": 2073186
+    },
+    "data/raw/ogora2021delimit.zip": {
+      "url": "https://www.data.bsee.gov/Production/Files/ogora2021delimit.zip",
+      "sha256": "91f63295eae703113758a91359406b642b73c213c4890ca8bb5d86b008e19376",
+      "bytes": 1844625
+    },
+    "data/raw/ogora2022delimit.zip": {
+      "url": "https://www.data.bsee.gov/Production/Files/ogora2022delimit.zip",
+      "sha256": "2436cf6ce81e7f5ec0a81a6ec6e140165049c03be4c2525c8f22e54076673651",
+      "bytes": 1690006
+    },
+    "data/raw/ogora2023delimit.zip": {
+      "url": "https://www.data.bsee.gov/Production/Files/ogora2023delimit.zip",
+      "sha256": "06bcced926ce3d0831de044832c6b0f395bc69f224af1f5a2a67a94c854782e3",
+      "bytes": 1637102
+    },
+    "data/raw/ogora2024delimit.zip": {
+      "url": "https://www.data.bsee.gov/Production/Files/ogora2024delimit.zip",
+      "sha256": "b02aed3721b414a07026276492f4fc0a5af18e4a0c3e7597197b212cffadb39e",
+      "bytes": 1400354
+    },
+    "data/raw/ogora2025delimit.zip": {
+      "url": "https://www.data.bsee.gov/Production/Files/ogora2025delimit.zip",
+      "sha256": "ad63ed38d8acac68839f54e76b293851c621027f76cf5cc6ff96abd44da08330",
+      "bytes": 1321720
+    }
+  }
+}

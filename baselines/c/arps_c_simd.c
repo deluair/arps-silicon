@@ -1,0 +1,715 @@
+/*
+ * Matched NEON-C baseline for Batched Arps (1945) Decline Curve Analysis.
+ * Compile: clang -O3 baselines/c/arps_c_simd.c -lm -o baselines/c/arps_c_simd
+ *
+ * Uses explicit ARM64 NEON float64x2_t intrinsics (<arm_neon.h>) implementing the
+ * EXACT same branch-free exp_2d / ln_2d, Taylor limit, LM+KKT solver, Modified-Hyperbolic
+ * EUR, binary protocol, TOCTOU-free aliasing guard, and timer boundaries as dist/arps_arm64.
+ */
+#include <arm_neon.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static const uint64_t MAGIC_IN  = 0x31304E4953505241ULL; /* "ARPSIN01" */
+static const uint64_t MAGIC_OUT = 0x3154554F53505241ULL; /* "ARPSOUT1" */
+
+static const double LN2_HI = 6.93147180558298714e-01;    /* 0x3fe62e42fefa0000 */
+static const double LN2_LO = 1.64659495828970823e-12;    /* 0x3d7cf79abc9e3b3a */
+static const double INV_LN2 = 1.44269504088896340736;
+static const double SQRT2_VAL = 1.41421356237309504880;
+
+static inline int is_finite_d(double x) {
+    uint64_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+}
+
+static inline uint64_t read_cntfrq(void) {
+    uint64_t f;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    return f;
+}
+
+static inline uint64_t read_cntvct(void) {
+    uint64_t t;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t) :: "memory");
+    return t;
+}
+
+static inline float64x2_t neon_exp_2d(float64x2_t x) {
+    x = vmaxnmq_f64(x, vdupq_n_f64(-708.0));
+    x = vminnmq_f64(x, vdupq_n_f64(709.0));
+    float64x2_t kf = vrndnq_f64(vmulq_f64(x, vdupq_n_f64(INV_LN2)));
+    int64x2_t k = vcvtq_s64_f64(kf);
+    float64x2_t r = vfmsq_f64(vfmsq_f64(x, kf, vdupq_n_f64(LN2_HI)), kf, vdupq_n_f64(LN2_LO));
+
+    float64x2_t p = vdupq_n_f64(1.0 / 6227020800.0);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 479001600.0), p, r);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 39916800.0), p, r);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 3628800.0), p, r);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 362880.0), p, r);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 40320.0), p, r);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 5040.0), p, r);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 720.0), p, r);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 120.0), p, r);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 24.0), p, r);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 6.0), p, r);
+    p = vfmaq_f64(vdupq_n_f64(0.5), p, r);
+    p = vfmaq_f64(vdupq_n_f64(1.0), p, r);
+    p = vfmaq_f64(vdupq_n_f64(1.0), p, r);
+
+    int64x2_t k1 = vshrq_n_s64(k, 1);
+    int64x2_t k2 = vsubq_s64(k, k1);
+    int64x2_t bias = vdupq_n_s64(1023);
+    float64x2_t s1 = vreinterpretq_f64_s64(vshlq_n_s64(vaddq_s64(k1, bias), 52));
+    float64x2_t s2 = vreinterpretq_f64_s64(vshlq_n_s64(vaddq_s64(k2, bias), 52));
+    return vmulq_f64(vmulq_f64(p, s1), s2);
+}
+
+static inline float64x2_t neon_ln_2d(float64x2_t x) {
+    uint64x2_t xb = vreinterpretq_u64_f64(x);
+    int64x2_t e = vsubq_s64(vreinterpretq_s64_u64(vshrq_n_u64(xb, 52)), vdupq_n_s64(1023));
+    uint64x2_t mb = vorrq_u64(vandq_u64(xb, vdupq_n_u64(0x000FFFFFFFFFFFFFULL)),
+                              vdupq_n_u64(0x3FF0000000000000ULL));
+    float64x2_t m = vreinterpretq_f64_u64(mb);
+    uint64x2_t gt = vcgtq_f64(m, vdupq_n_f64(SQRT2_VAL));
+    e = vsubq_s64(e, vreinterpretq_s64_u64(gt));
+    m = vbslq_f64(gt, vmulq_f64(m, vdupq_n_f64(0.5)), m);
+
+    float64x2_t one = vdupq_n_f64(1.0);
+    float64x2_t s = vdivq_f64(vsubq_f64(m, one), vaddq_f64(m, one));
+    float64x2_t w = vmulq_f64(s, s);
+    float64x2_t p = vdupq_n_f64(1.0 / 19.0);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 17.0), p, w);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 15.0), p, w);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 13.0), p, w);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 11.0), p, w);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 9.0), p, w);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 7.0), p, w);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 5.0), p, w);
+    p = vfmaq_f64(vdupq_n_f64(1.0 / 3.0), p, w);
+
+    float64x2_t s2 = vaddq_f64(s, s);
+    float64x2_t lnm = vfmaq_f64(s2, vmulq_f64(s2, w), p);
+    float64x2_t ef = vcvtq_f64_s64(e);
+    return vfmaq_f64(vfmaq_f64(lnm, ef, vdupq_n_f64(LN2_LO)), ef, vdupq_n_f64(LN2_HI));
+}
+
+static inline double scalar_exp(double x) {
+    return vgetq_lane_f64(neon_exp_2d(vdupq_n_f64(x)), 0);
+}
+static inline double scalar_ln(double x) {
+    return vgetq_lane_f64(neon_ln_2d(vdupq_n_f64(x)), 0);
+}
+
+static inline void eval_arps_vec2(
+    float64x2_t vt, float64x2_t vqi, float64x2_t vDi, float64x2_t vb,
+    float64x2_t *vqhat, float64x2_t *vJ0, float64x2_t *vJ1, float64x2_t *vJ2
+) {
+    float64x2_t vu = vmulq_f64(vDi, vt);
+    float64x2_t vz = vmulq_f64(vb, vu);
+    float64x2_t v1pz = vaddq_f64(vdupq_n_f64(1.0), vz);
+
+    /* Taylor E */
+    float64x2_t pe = vdupq_n_f64(-0.1);
+    pe = vfmaq_f64(vdupq_n_f64(1.0/9.0), pe, vz);
+    pe = vfmaq_f64(vdupq_n_f64(-0.125), pe, vz);
+    pe = vfmaq_f64(vdupq_n_f64(1.0/7.0), pe, vz);
+    pe = vfmaq_f64(vdupq_n_f64(-1.0/6.0), pe, vz);
+    pe = vfmaq_f64(vdupq_n_f64(0.2), pe, vz);
+    pe = vfmaq_f64(vdupq_n_f64(-0.25), pe, vz);
+    pe = vfmaq_f64(vdupq_n_f64(1.0/3.0), pe, vz);
+    pe = vfmaq_f64(vdupq_n_f64(-0.5), pe, vz);
+    pe = vfmaq_f64(vdupq_n_f64(1.0), pe, vz);
+    float64x2_t E_tay = vnegq_f64(vmulq_f64(vu, pe));
+
+    /* Taylor dE/db */
+    float64x2_t pd = vdupq_n_f64(-1.0/110.0);
+    pd = vfmaq_f64(vdupq_n_f64(1.0/90.0), pd, vz);
+    pd = vfmaq_f64(vdupq_n_f64(-1.0/72.0), pd, vz);
+    pd = vfmaq_f64(vdupq_n_f64(1.0/56.0), pd, vz);
+    pd = vfmaq_f64(vdupq_n_f64(-1.0/42.0), pd, vz);
+    pd = vfmaq_f64(vdupq_n_f64(1.0/30.0), pd, vz);
+    pd = vfmaq_f64(vdupq_n_f64(-1.0/20.0), pd, vz);
+    pd = vfmaq_f64(vdupq_n_f64(1.0/12.0), pd, vz);
+    pd = vfmaq_f64(vdupq_n_f64(-1.0/6.0), pd, vz);
+    pd = vfmaq_f64(vdupq_n_f64(0.5), pd, vz);
+    float64x2_t dE_tay = vmulq_f64(vdivq_f64(vmulq_f64(vu, vu), v1pz), pd);
+
+    /* Log branch */
+    float64x2_t ln1z = neon_ln_2d(v1pz);
+    float64x2_t b_safe = vmaxnmq_f64(vb, vdupq_n_f64(1e-6));
+    float64x2_t E_log = vnegq_f64(vdivq_f64(ln1z, b_safe));
+    float64x2_t dE_log = vdivq_f64(vsubq_f64(vmulq_f64(v1pz, ln1z), vz),
+                                   vmulq_f64(vmulq_f64(b_safe, b_safe), v1pz));
+
+    uint64x2_t mask = vcgtq_f64(vz, vdupq_n_f64(0.05));
+    float64x2_t vE = vbslq_f64(mask, E_log, E_tay);
+    float64x2_t vdE = vbslq_f64(mask, dE_log, dE_tay);
+
+    float64x2_t vg = neon_exp_2d(vE);
+    float64x2_t vqh = vmulq_f64(vqi, vg);
+    *vqhat = vqh;
+    *vJ0 = vg;
+    *vJ1 = vnegq_f64(vdivq_f64(vmulq_f64(vqh, vt), v1pz));
+    *vJ2 = vmulq_f64(vqh, vdE);
+}
+
+static void eval_normals(
+    const double *t, const double *q, uint32_t n_obs,
+    double qi, double Di, double b, double out[10]
+) {
+    float64x2_t vqi = vdupq_n_f64(qi), vDi = vdupq_n_f64(Di), vb = vdupq_n_f64(b);
+    float64x2_t vsse = vdupq_n_f64(0.0), vg0 = vsse, vg1 = vsse, vg2 = vsse;
+    float64x2_t vh00 = vsse, vh01 = vsse, vh02 = vsse, vh11 = vsse, vh12 = vsse, vh22 = vsse;
+    const double mask10_arr[2] = {1.0, 0.0};
+    float64x2_t vmask = vdupq_n_f64(1.0);
+
+    for (uint32_t k = 0; k < n_obs; k += 2) {
+        float64x2_t vt, vq;
+        if (k + 1 < n_obs) {
+            vt = vld1q_f64(t + k);
+            vq = vld1q_f64(q + k);
+        } else {
+            vt = vdupq_n_f64(t[k]);
+            vq = vdupq_n_f64(q[k]);
+            vmask = vld1q_f64(mask10_arr);
+        }
+        float64x2_t vqh, vj0, vj1, vj2;
+        eval_arps_vec2(vt, vqi, vDi, vb, &vqh, &vj0, &vj1, &vj2);
+        float64x2_t vr = vmulq_f64(vsubq_f64(vqh, vq), vmask);
+        vj0 = vmulq_f64(vj0, vmask);
+        vj1 = vmulq_f64(vj1, vmask);
+        vj2 = vmulq_f64(vj2, vmask);
+
+        vsse = vfmaq_f64(vsse, vr, vr);
+        vg0  = vfmaq_f64(vg0,  vj0, vr);
+        vg1  = vfmaq_f64(vg1,  vj1, vr);
+        vg2  = vfmaq_f64(vg2,  vj2, vr);
+        vh00 = vfmaq_f64(vh00, vj0, vj0);
+        vh01 = vfmaq_f64(vh01, vj0, vj1);
+        vh02 = vfmaq_f64(vh02, vj0, vj2);
+        vh11 = vfmaq_f64(vh11, vj1, vj1);
+        vh12 = vfmaq_f64(vh12, vj1, vj2);
+        vh22 = vfmaq_f64(vh22, vj2, vj2);
+    }
+    out[0] = vaddvq_f64(vsse); out[1] = vaddvq_f64(vg0); out[2] = vaddvq_f64(vg1); out[3] = vaddvq_f64(vg2);
+    out[4] = vaddvq_f64(vh00); out[5] = vaddvq_f64(vh01); out[6] = vaddvq_f64(vh02);
+    out[7] = vaddvq_f64(vh11); out[8] = vaddvq_f64(vh12); out[9] = vaddvq_f64(vh22);
+}
+
+static double eval_sse_only(
+    const double *t, const double *q, uint32_t n_obs,
+    double qi, double Di, double b
+) {
+    float64x2_t vqi = vdupq_n_f64(qi), vDi = vdupq_n_f64(Di), vb = vdupq_n_f64(b);
+    float64x2_t vsse = vdupq_n_f64(0.0);
+    const double mask10_arr[2] = {1.0, 0.0};
+    float64x2_t vmask = vdupq_n_f64(1.0);
+    float64x2_t b_safe = vmaxnmq_f64(vb, vdupq_n_f64(1e-6));
+
+    for (uint32_t k = 0; k < n_obs; k += 2) {
+        float64x2_t vt, vq;
+        if (k + 1 < n_obs) {
+            vt = vld1q_f64(t + k);
+            vq = vld1q_f64(q + k);
+        } else {
+            vt = vdupq_n_f64(t[k]);
+            vq = vdupq_n_f64(q[k]);
+            vmask = vld1q_f64(mask10_arr);
+        }
+        float64x2_t vu = vmulq_f64(vDi, vt);
+        float64x2_t vz = vmulq_f64(vb, vu);
+        float64x2_t pe = vdupq_n_f64(-0.1);
+        pe = vfmaq_f64(vdupq_n_f64(1.0/9.0), pe, vz);
+        pe = vfmaq_f64(vdupq_n_f64(-0.125), pe, vz);
+        pe = vfmaq_f64(vdupq_n_f64(1.0/7.0), pe, vz);
+        pe = vfmaq_f64(vdupq_n_f64(-1.0/6.0), pe, vz);
+        pe = vfmaq_f64(vdupq_n_f64(0.2), pe, vz);
+        pe = vfmaq_f64(vdupq_n_f64(-0.25), pe, vz);
+        pe = vfmaq_f64(vdupq_n_f64(1.0/3.0), pe, vz);
+        pe = vfmaq_f64(vdupq_n_f64(-0.5), pe, vz);
+        pe = vfmaq_f64(vdupq_n_f64(1.0), pe, vz);
+        float64x2_t E_tay = vnegq_f64(vmulq_f64(vu, pe));
+        float64x2_t E_log = vnegq_f64(vdivq_f64(neon_ln_2d(vaddq_f64(vdupq_n_f64(1.0), vz)), b_safe));
+        float64x2_t vE = vbslq_f64(vcgtq_f64(vz, vdupq_n_f64(0.05)), E_log, E_tay);
+        float64x2_t vr = vmulq_f64(vsubq_f64(vmulq_f64(vqi, neon_exp_2d(vE)), vq), vmask);
+        vsse = vfmaq_f64(vsse, vr, vr);
+    }
+    return vaddvq_f64(vsse);
+}
+
+static int chol_solve(const double buf[10], int fix_b, double lam, double delta[3]) {
+    double g0 = buf[1], g1 = buf[2], g2 = buf[3];
+    double a00 = buf[4] + lam * (buf[4] > 1e-12 ? buf[4] : 1e-12);
+    double a01 = buf[5], a02 = buf[6];
+    double a11 = buf[7] + lam * (buf[7] > 1e-12 ? buf[7] : 1e-12);
+    double a12 = buf[8];
+    double a22 = buf[9] + lam * (buf[9] > 1e-12 ? buf[9] : 1e-12);
+
+    if (a00 <= 1e-30) return 1;
+    double l00 = sqrt(a00);
+    double l10 = a01 / l00;
+    double p1 = a11 - l10 * l10;
+    if (p1 <= 1e-30) return 1;
+    double l11 = sqrt(p1);
+    if (fix_b) {
+        double y0 = -g0 / l00;
+        double y1 = (-g1 - l10 * y0) / l11;
+        delta[1] = y1 / l11;
+        delta[0] = (y0 - l10 * delta[1]) / l00;
+        delta[2] = 0.0;
+        return 0;
+    }
+    double l20 = a02 / l00;
+    double l21 = (a12 - l20 * l10) / l11;
+    double p2 = a22 - l20 * l20 - l21 * l21;
+    if (p2 <= 1e-30) return 1;
+    double l22 = sqrt(p2);
+    double y0 = -g0 / l00;
+    double y1 = (-g1 - l10 * y0) / l11;
+    double y2 = (-g2 - l20 * y0 - l21 * y1) / l22;
+    delta[2] = y2 / l22;
+    delta[1] = (y1 - l21 * delta[2]) / l11;
+    delta[0] = (y0 - l10 * delta[1] - l20 * delta[2]) / l00;
+    return 0;
+}
+
+static inline double clamp_d(double v, double lo, double hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static void lm_solve(
+    const double *t, const double *q, uint32_t n_obs,
+    int fix_b, uint32_t max_iter,
+    double qi, double Di, double b, double q0, double b_max, double tol,
+    double *out_qi, double *out_Di, double *out_b, double *out_sse,
+    uint32_t *out_iters, uint32_t *out_conv
+) {
+    double q_min = q0 * 1e-6;
+    if (q_min < 1e-9) q_min = 1e-9;
+    double q_max = q0 * 100.0;
+
+    qi = clamp_d(qi, q_min, q_max);
+    Di = clamp_d(Di, 1e-5, 50.0);
+    if (!fix_b) b = clamp_d(b, 0.0, b_max);
+
+    double buf[10];
+    eval_normals(t, q, n_obs, qi, Di, b, buf);
+    double sse = buf[0];
+    double lam = 1e-3;
+    uint32_t iters = 0, conv = 0;
+
+    while (iters < max_iter) {
+        iters++;
+        int fix_b_eff = fix_b;
+        if (!fix_b_eff) {
+            if ((b <= 0.0 && buf[3] > 0.0) || (b >= b_max && buf[3] < 0.0)) {
+                fix_b_eff = 1;
+            }
+        }
+        double delta[3];
+        if (chol_solve(buf, fix_b_eff, lam, delta) != 0) {
+            lam *= 10.0;
+            if (lam > 1e12) { conv = 1; break; }
+            continue;
+        }
+        double qi_n = clamp_d(qi + delta[0], q_min, q_max);
+        double Di_n = clamp_d(Di + delta[1], 1e-5, 50.0);
+        double b_n = fix_b ? b : clamp_d(b + delta[2], 0.0, b_max);
+
+        double sse_n = eval_sse_only(t, q, n_obs, qi_n, Di_n, b_n);
+        if (sse_n < sse) {
+            double denom = sse > 1e-30 ? sse : 1e-30;
+            double rel_imp = (sse - sse_n) / denom;
+            double dq = fabs(qi_n - qi) / (qi > 1e-12 ? qi : 1e-12);
+            double dD = fabs(Di_n - Di) / (Di > 1e-12 ? Di : 1e-12);
+            double db = fabs(b_n - b);
+            double max_step = dq > dD ? dq : dD;
+            if (db > max_step) max_step = db;
+
+            qi = qi_n; Di = Di_n; b = b_n; sse = sse_n;
+            lam *= 0.3;
+            if (lam < 1e-12) lam = 1e-12;
+            if (rel_imp < 1e-15 || (rel_imp < tol && max_step < 1e-9)) {
+                conv = 1;
+                break;
+            }
+            eval_normals(t, q, n_obs, qi, Di, b, buf);
+            sse = buf[0];
+        } else {
+            lam *= 10.0;
+            if (lam > 1e12) { conv = 1; break; }
+        }
+    }
+    *out_qi = qi; *out_Di = Di; *out_b = b; *out_sse = sse;
+    *out_iters = iters; *out_conv = conv;
+}
+
+static double eur_hyp_integral(double qi, double Di, double b, double t_h) {
+    static const double ec[10] = {
+        1.0, -0.5, 1.0/3.0, -0.25, 0.2, -1.0/6.0, 1.0/7.0, -0.125, 1.0/9.0, -0.1
+    };
+    static const double pc[8] = {
+        1.0, -0.5, 1.0/6.0, -1.0/24.0, 1.0/120.0, -1.0/720.0, 1.0/5040.0, -1.0/40320.0
+    };
+    if (t_h <= 0.0) return 0.0;
+    double u = Di * t_h;
+    double z = b * u;
+    double Lb;
+    if (z < 0.05) {
+        double p = ec[9];
+        for (int k = 8; k >= 0; --k) p = fma(p, z, ec[k]);
+        Lb = u * p;
+    } else {
+        Lb = scalar_ln(1.0 + z) / b;
+    }
+    double w = (1.0 - b) * Lb;
+    double phi;
+    if (fabs(w) < 0.05) {
+        double p = pc[7];
+        for (int k = 6; k >= 0; --k) p = fma(p, w, pc[k]);
+        phi = p;
+    } else {
+        phi = (1.0 - scalar_exp(-w)) / w;
+    }
+    return (qi * Lb / Di) * phi;
+}
+
+static void compute_eur(
+    double qi, double Di, double b, double d_min, double horizon, double scale_days,
+    double *eur_h, double *eur_inf, double *t_switch
+) {
+    double t_s, q_s, D_term;
+    if (b <= 1e-9) {
+        t_s = 0.0; q_s = qi; D_term = Di > d_min ? Di : d_min;
+    } else if (d_min <= 0.0) {
+        t_s = 1e30; q_s = 0.0; D_term = Di;
+    } else if (Di <= d_min) {
+        t_s = 0.0; q_s = qi; D_term = d_min;
+    } else {
+        t_s = (Di - d_min) / (b * Di * d_min);
+        q_s = qi * scalar_exp(-scalar_ln(Di / d_min) / b);
+        D_term = d_min;
+    }
+    double t_h = horizon < t_s ? horizon : t_s;
+    double I_h = eur_hyp_integral(qi, Di, b, t_h);
+    double t_e = horizon - t_s;
+    double I_e = t_e > 0.0 ? (q_s / D_term) * (1.0 - scalar_exp(-D_term * t_e)) : 0.0;
+    *eur_h = scale_days * (I_h + I_e);
+    if (d_min > 0.0 || b <= 1e-9) {
+        *eur_inf = scale_days * (eur_hyp_integral(qi, Di, b, t_s) + q_s / D_term);
+    } else if (b < 1.0) {
+        *eur_inf = scale_days * qi / (Di * (1.0 - b));
+    } else {
+        *eur_inf = 1e30;
+    }
+    *t_switch = t_s;
+}
+
+static void compute_se(const double buf[10], uint32_t n_obs, double se[3]) {
+    double dof = n_obs > 3 ? (double)(n_obs - 3) : 1.0;
+    double s2 = buf[0] / dof;
+    double h00 = buf[4], h01 = buf[5], h02 = buf[6];
+    double h11 = buf[7], h12 = buf[8], h22 = buf[9];
+    double m = h00 > h11 ? h00 : h11;
+    if (h22 > m) m = h22;
+    if (1e-12 > m) m = 1e-12;
+    double ptol = m * 1e-18;
+    if (h00 <= ptol) { se[0] = se[1] = se[2] = 0.0; return; }
+    double l00 = sqrt(h00);
+    double l10 = h01 / l00;
+    double p1 = h11 - l10 * l10;
+    if (p1 <= ptol) { se[0] = se[1] = se[2] = 0.0; return; }
+    double l11 = sqrt(p1);
+    double l20 = h02 / l00;
+    double l21 = (h12 - l20 * l10) / l11;
+    double p2 = h22 - l20 * l20 - l21 * l21;
+    if (p2 <= ptol) { se[0] = se[1] = se[2] = 0.0; return; }
+    double l22 = sqrt(p2);
+
+    double m00 = 1.0 / l00;
+    double m11 = 1.0 / l11;
+    double m10 = -(l10 * m00) / l11;
+    double m22 = 1.0 / l22;
+    double m21 = -(l21 * m11) / l22;
+    double m20 = -(l20 * m00 + l21 * m10) / l22;
+
+    se[0] = sqrt((m00 * m00 + m10 * m10 + m20 * m20) * s2);
+    se[1] = sqrt((m11 * m11 + m21 * m21) * s2);
+    se[2] = sqrt((m22 * m22) * s2);
+}
+
+typedef struct __attribute__((packed)) {
+    uint64_t magic;
+    uint32_t version, mode, n_wells, total_obs, max_iter, flags;
+    double d_min, horizon_yr, b_max, tol;
+} ArpsInHdr;
+
+typedef struct __attribute__((packed)) {
+    uint64_t magic;
+    uint32_t version, mode, n_wells, count2;
+    uint64_t ticks, cntfrq, total_iters, n_b_ge_1, n_switched;
+} ArpsOutHdr;
+
+typedef struct __attribute__((packed)) {
+    uint32_t obs_off, n_obs;
+    double scale_days;
+} WellDesc0;
+
+typedef struct __attribute__((packed)) {
+    uint32_t obs_off, n_obs;
+    double qi, Di, b, scale_days;
+} WellDesc1;
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 1;
+    int fd_in = open(argv[1], O_RDONLY);
+    if (fd_in < 0) return 2;
+    struct stat st_in;
+    if (fstat(fd_in, &st_in) != 0 || st_in.st_size < 64) { close(fd_in); return 2; }
+    size_t in_size = (size_t)st_in.st_size;
+    const uint8_t *in_ptr = mmap(NULL, in_size, PROT_READ, MAP_PRIVATE, fd_in, 0);
+    if (in_ptr == MAP_FAILED) { close(fd_in); return 2; }
+
+    ArpsInHdr hdr;
+    memcpy(&hdr, in_ptr, 64);
+    if (hdr.magic != MAGIC_IN || hdr.version != 1 || hdr.mode > 3) return 3;
+    if (hdr.n_wells == 0) return 4;
+
+    size_t expected_in = 0, out_size = 0;
+    if (hdr.mode == 0) {
+        if (hdr.n_wells > 1000000U || hdr.total_obs == 0 || hdr.total_obs > 50000000U ||
+            hdr.max_iter == 0 || hdr.max_iter > 500U) return 4;
+        expected_in = 64ULL + (uint64_t)hdr.n_wells * 16ULL + (uint64_t)hdr.total_obs * 16ULL;
+        if (expected_in != in_size) return 4;
+        out_size = 64ULL + (uint64_t)hdr.n_wells * 192ULL;
+        if (!is_finite_d(hdr.d_min) || !is_finite_d(hdr.horizon_yr) ||
+            !is_finite_d(hdr.b_max) || !is_finite_d(hdr.tol)) return 5;
+        if (hdr.d_min < 0.0 || hdr.horizon_yr <= 0.0 || hdr.b_max <= 0.0 ||
+            hdr.b_max > 5.0 || hdr.tol <= 0.0) return 4;
+        const WellDesc0 *descs = (const WellDesc0 *)(in_ptr + 64);
+        for (uint32_t w = 0; w < hdr.n_wells; ++w) {
+            if (descs[w].n_obs < 4 || (uint64_t)descs[w].obs_off + descs[w].n_obs > hdr.total_obs) return 4;
+            if (!is_finite_d(descs[w].scale_days) || descs[w].scale_days <= 0.0) return 5;
+        }
+        const double *t_all = (const double *)(in_ptr + 64 + (size_t)hdr.n_wells * 16);
+        const double *q_all = t_all + hdr.total_obs;
+        for (uint32_t i = 0; i < hdr.total_obs; ++i) {
+            if (!is_finite_d(t_all[i]) || t_all[i] < 0.0) return 5;
+            if (!is_finite_d(q_all[i]) || q_all[i] <= 0.0) return 5;
+        }
+    } else if (hdr.mode == 1) {
+        if (hdr.n_wells > 1000000U || hdr.total_obs == 0 || hdr.total_obs > 50000000U) return 4;
+        expected_in = 64ULL + (uint64_t)hdr.n_wells * 40ULL + (uint64_t)hdr.total_obs * 16ULL;
+        if (expected_in != in_size) return 4;
+        out_size = 64ULL + (uint64_t)hdr.total_obs * 40ULL + (uint64_t)hdr.n_wells * 24ULL;
+        if (!is_finite_d(hdr.d_min) || !is_finite_d(hdr.horizon_yr) ||
+            !is_finite_d(hdr.b_max) || !is_finite_d(hdr.tol)) return 5;
+        if (hdr.d_min < 0.0 || hdr.horizon_yr <= 0.0 || hdr.b_max <= 0.0 ||
+            hdr.b_max > 5.0 || hdr.tol <= 0.0) return 4;
+        const WellDesc1 *descs = (const WellDesc1 *)(in_ptr + 64);
+        for (uint32_t w = 0; w < hdr.n_wells; ++w) {
+            if (descs[w].n_obs == 0 || (uint64_t)descs[w].obs_off + descs[w].n_obs > hdr.total_obs) return 4;
+            if (!is_finite_d(descs[w].qi) || descs[w].qi <= 0.0 ||
+                !is_finite_d(descs[w].Di) || descs[w].Di <= 0.0 ||
+                !is_finite_d(descs[w].b) || descs[w].b < 0.0 ||
+                !is_finite_d(descs[w].scale_days) || descs[w].scale_days <= 0.0) return 5;
+        }
+        const double *t_all = (const double *)(in_ptr + 64 + (size_t)hdr.n_wells * 40);
+        const double *q_all = t_all + hdr.total_obs;
+        for (uint32_t i = 0; i < hdr.total_obs; ++i) {
+            if (!is_finite_d(t_all[i]) || t_all[i] < 0.0) return 5;
+            if (!is_finite_d(q_all[i]) || q_all[i] <= 0.0) return 5;
+        }
+    } else {
+        if (hdr.n_wells > 10000000U) return 4;
+        expected_in = 64ULL + (uint64_t)hdr.n_wells * 8ULL;
+        if (expected_in != in_size) return 4;
+        out_size = expected_in;
+        const double *x = (const double *)(in_ptr + 64);
+        for (uint32_t i = 0; i < hdr.n_wells; ++i) {
+            if (!is_finite_d(x[i])) return 5;
+            if (hdr.mode == 3 && x[i] <= 0.0) return 5;
+        }
+    }
+
+    int fd_out = open(argv[2], O_RDWR | O_CREAT, 0644);
+    if (fd_out < 0) return 7;
+    struct stat st_out;
+    if (fstat(fd_out, &st_out) != 0) { close(fd_out); return 7; }
+    if (st_in.st_dev == st_out.st_dev && st_in.st_ino == st_out.st_ino) {
+        close(fd_out); close(fd_in);
+        return 6;
+    }
+    if (ftruncate(fd_out, (off_t)out_size) != 0) { close(fd_out); return 7; }
+    uint8_t *out_ptr = mmap(NULL, out_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd_out, 0);
+    if (out_ptr == MAP_FAILED) { close(fd_out); return 7; }
+
+    uint64_t total_iters = 0, n_b_ge_1 = 0, n_switched = 0;
+    uint32_t n_conv = 0;
+    uint64_t cntfrq = read_cntfrq();
+    uint64_t t0 = read_cntvct();
+
+    if (hdr.mode == 2) {
+        const double *x = (const double *)(in_ptr + 64);
+        double *y = (double *)(out_ptr + 64);
+        uint32_t i = 0;
+        for (; i + 1 < hdr.n_wells; i += 2) vst1q_f64(y + i, neon_exp_2d(vld1q_f64(x + i)));
+        if (i < hdr.n_wells) y[i] = scalar_exp(x[i]);
+    } else if (hdr.mode == 3) {
+        const double *x = (const double *)(in_ptr + 64);
+        double *y = (double *)(out_ptr + 64);
+        uint32_t i = 0;
+        for (; i + 1 < hdr.n_wells; i += 2) vst1q_f64(y + i, neon_ln_2d(vld1q_f64(x + i)));
+        if (i < hdr.n_wells) y[i] = scalar_ln(x[i]);
+    } else if (hdr.mode == 1) {
+        const WellDesc1 *descs = (const WellDesc1 *)(in_ptr + 64);
+        const double *t_all = (const double *)(in_ptr + 64 + (size_t)hdr.n_wells * 40);
+        const double *q_all = t_all + hdr.total_obs;
+        double *out_obs = (double *)(out_ptr + 64);
+        double *out_eur = (double *)(out_ptr + 64 + (size_t)hdr.total_obs * 40);
+        for (uint32_t w = 0; w < hdr.n_wells; ++w) {
+            uint32_t off = descs[w].obs_off, n = descs[w].n_obs;
+            float64x2_t vqi = vdupq_n_f64(descs[w].qi);
+            float64x2_t vDi = vdupq_n_f64(descs[w].Di);
+            float64x2_t vb = vdupq_n_f64(descs[w].b);
+            for (uint32_t k = 0; k < n; k += 2) {
+                float64x2_t vt = (k + 1 < n) ? vld1q_f64(t_all + off + k) : vdupq_n_f64(t_all[off + k]);
+                float64x2_t vq = (k + 1 < n) ? vld1q_f64(q_all + off + k) : vdupq_n_f64(q_all[off + k]);
+                float64x2_t vqh, vj0, vj1, vj2;
+                eval_arps_vec2(vt, vqi, vDi, vb, &vqh, &vj0, &vj1, &vj2);
+                float64x2_t vr = vsubq_f64(vqh, vq);
+                double *d0 = out_obs + (size_t)(off + k) * 5;
+                d0[0] = vgetq_lane_f64(vqh, 0); d0[1] = vgetq_lane_f64(vr, 0);
+                d0[2] = vgetq_lane_f64(vj0, 0); d0[3] = vgetq_lane_f64(vj1, 0); d0[4] = vgetq_lane_f64(vj2, 0);
+                if (k + 1 < n) {
+                    double *d1 = d0 + 5;
+                    d1[0] = vgetq_lane_f64(vqh, 1); d1[1] = vgetq_lane_f64(vr, 1);
+                    d1[2] = vgetq_lane_f64(vj0, 1); d1[3] = vgetq_lane_f64(vj1, 1); d1[4] = vgetq_lane_f64(vj2, 1);
+                }
+            }
+            double eh, ei, ts;
+            compute_eur(descs[w].qi, descs[w].Di, descs[w].b, hdr.d_min, hdr.horizon_yr, descs[w].scale_days, &eh, &ei, &ts);
+            out_eur[w * 3 + 0] = eh; out_eur[w * 3 + 1] = ei; out_eur[w * 3 + 2] = ts;
+        }
+    } else {
+        const WellDesc0 *descs = (const WellDesc0 *)(in_ptr + 64);
+        const double *t_all = (const double *)(in_ptr + 64 + (size_t)hdr.n_wells * 16);
+        const double *q_all = t_all + hdr.total_obs;
+        double *out_recs = (double *)(out_ptr + 64);
+        for (uint32_t w = 0; w < hdr.n_wells; ++w) {
+            const double *tw = t_all + descs[w].obs_off;
+            const double *qw = q_all + descs[w].obs_off;
+            uint32_t n = descs[w].n_obs;
+            double scale_days = descs[w].scale_days;
+            double q0 = qw[0];
+
+            double st = 0, stt = 0, sy = 0, sty = 0, sq = 0;
+            for (uint32_t k = 0; k < n; ++k) {
+                double yk = scalar_ln(qw[k]);
+                st += tw[k]; stt = fma(tw[k], tw[k], stt);
+                sy += yk; sty = fma(tw[k], yk, sty);
+                sq += qw[k];
+            }
+            double N = (double)n;
+            double qm = sq / N;
+            double denom = N * stt - st * st;
+            double D_est = 0.5;
+            if (denom > 1e-12) {
+                D_est = clamp_d(-(N * sty - st * sy) / denom, 0.02, 5.0);
+            }
+            double sst = 0;
+            for (uint32_t k = 0; k < n; ++k) {
+                double d = qw[k] - qm;
+                sst = fma(d, d, sst);
+            }
+
+            double b_qi, b_Di, b_b, b_sse;
+            uint32_t b_it, b_cv;
+            double b1 = 0.5 < hdr.b_max ? 0.5 : hdr.b_max;
+            lm_solve(tw, qw, n, 0, hdr.max_iter, q0, D_est, b1, q0, hdr.b_max, hdr.tol,
+                     &b_qi, &b_Di, &b_b, &b_sse, &b_it, &b_cv);
+            total_iters += b_it;
+            double sse_start1 = b_sse;
+            double ms_imp = 0.0;
+            double *rec = out_recs + (size_t)w * 24;
+
+            if (hdr.flags & 1U) {
+                double q2, D2, b2, s2; uint32_t it2, cv2;
+                double d_init2 = 2.0 * D_est < 5.0 ? 2.0 * D_est : 5.0;
+                double b_init2 = 1.2 < hdr.b_max ? 1.2 : hdr.b_max;
+                lm_solve(tw, qw, n, 0, hdr.max_iter, q0, d_init2, b_init2, q0, hdr.b_max, hdr.tol,
+                         &q2, &D2, &b2, &s2, &it2, &cv2);
+                total_iters += it2;
+                if (s2 < b_sse) { b_qi = q2; b_Di = D2; b_b = b2; b_sse = s2; b_it = it2; b_cv = cv2; }
+
+                double d_init3 = 0.5 * D_est > 0.02 ? 0.5 * D_est : 0.02;
+                double b_init3 = 0.05 < hdr.b_max ? 0.05 : hdr.b_max;
+                lm_solve(tw, qw, n, 0, hdr.max_iter, q0, d_init3, b_init3, q0, hdr.b_max, hdr.tol,
+                         &q2, &D2, &b2, &s2, &it2, &cv2);
+                total_iters += it2;
+                if (s2 < b_sse) { b_qi = q2; b_Di = D2; b_b = b2; b_sse = s2; b_it = it2; b_cv = cv2; }
+
+                if (sse_start1 - b_sse > 1e-10 * sse_start1) ms_imp = 1.0;
+
+                lm_solve(tw, qw, n, 1, hdr.max_iter, q0, D_est, 0.0, q0, hdr.b_max, hdr.tol,
+                         &q2, &D2, &b2, &s2, &it2, &cv2);
+                total_iters += it2;
+                rec[12] = q2; rec[13] = D2; rec[14] = sqrt(s2 / N);
+                double eh, ei, ts;
+                compute_eur(q2, D2, 0.0, hdr.d_min, hdr.horizon_yr, scale_days, &eh, &ei, &ts);
+                rec[15] = eh;
+
+                lm_solve(tw, qw, n, 1, hdr.max_iter, q0, D_est, 1.0, q0, hdr.b_max, hdr.tol,
+                         &q2, &D2, &b2, &s2, &it2, &cv2);
+                total_iters += it2;
+                rec[16] = q2; rec[17] = D2; rec[18] = sqrt(s2 / N);
+                compute_eur(q2, D2, 1.0, hdr.d_min, hdr.horizon_yr, scale_days, &eh, &ei, &ts);
+                rec[19] = eh;
+            } else {
+                for (int k = 12; k < 20; ++k) rec[k] = 0.0;
+            }
+
+            rec[0] = b_qi; rec[1] = b_Di; rec[2] = b_b;
+            rec[3] = sqrt(b_sse / N);
+            rec[4] = 1.0 - b_sse / (sst > 1e-30 ? sst : 1e-30);
+            double eh, ei, ts;
+            compute_eur(b_qi, b_Di, b_b, hdr.d_min, hdr.horizon_yr, scale_days, &eh, &ei, &ts);
+            rec[5] = eh; rec[6] = ei; rec[7] = ts;
+            if (ts > 0.0 && ts < hdr.horizon_yr) n_switched++;
+            if (b_b >= 1.0) { rec[23] = 1.0; n_b_ge_1++; } else { rec[23] = 0.0; }
+
+            double nbuf[10], se[3];
+            eval_normals(tw, qw, n, b_qi, b_Di, b_b, nbuf);
+            compute_se(nbuf, n, se);
+            rec[8] = se[0]; rec[9] = se[1]; rec[10] = se[2];
+            rec[11] = b_sse;
+            rec[20] = (double)b_it; rec[21] = (double)b_cv; rec[22] = ms_imp;
+            n_conv += b_cv;
+        }
+    }
+
+    uint64_t ticks = read_cntvct() - t0;
+    ArpsOutHdr oh = {
+        MAGIC_OUT, 1, hdr.mode, hdr.n_wells,
+        hdr.mode == 0 ? n_conv : hdr.total_obs,
+        ticks, cntfrq, total_iters, n_b_ge_1, n_switched
+    };
+    memcpy(out_ptr, &oh, 64);
+
+    munmap(out_ptr, out_size);
+    munmap((void *)in_ptr, in_size);
+    close(fd_out);
+    close(fd_in);
+    return 0;
+}

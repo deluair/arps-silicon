@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.DS_Store
+data/raw/
+data/arps_fits_arm64.bin
+baselines/c/arps_c
+baselines/c/arps_c_simd
+*.tmp
+/tmp/
