@@ -1,12 +1,15 @@
 /*
  * Matched NEON-C baseline for Batched Arps (1945) Decline Curve Analysis.
- * Compile: clang -O3 baselines/c/arps_c_simd.c -lm -o baselines/c/arps_c_simd
+ * Compile: clang -O3 -mcpu=native -Wall -Wextra baselines/c/arps_c_simd.c -lm -o baselines/c/arps_c_simd
  *
  * Uses explicit ARM64 NEON float64x2_t intrinsics (<arm_neon.h>) implementing the
- * EXACT same branch-free exp_2d / ln_2d, Taylor limit, LM+KKT solver, Modified-Hyperbolic
- * EUR, binary protocol, TOCTOU-free aliasing guard, and timer boundaries as dist/arps_arm64.
+ * EXACT same branch-free subnormal-safe ln_2d / split-k exp_2d, Taylor limit,
+ * full 3-variable box KKT active-set LM solver with Bates-Watts convergence,
+ * Modified-Hyperbolic EUR, private read-copy input, post-compute 0x7FF output guard,
+ * zero-fill/pre-touch output, checked munmap/close, and timer boundaries as dist/arps_arm64.
  */
 #include <arm_neon.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdint.h>
@@ -24,11 +27,17 @@ static const double LN2_HI = 6.93147180558298714e-01;    /* 0x3fe62e42fefa0000 *
 static const double LN2_LO = 1.64659495828970823e-12;    /* 0x3d7cf79abc9e3b3a */
 static const double INV_LN2 = 1.44269504088896340736;
 static const double SQRT2_VAL = 1.41421356237309504880;
+static const double SUBNORM_THRESH = 2.2250738585072014e-308; /* 2^-1022 */
+static const double TWO_54 = 18014398509481984.0;             /* 2^54 */
+
+static inline int is_finite_u64(uint64_t bits) {
+    return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+}
 
 static inline int is_finite_d(double x) {
     uint64_t bits;
     memcpy(&bits, &x, sizeof(bits));
-    return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+    return is_finite_u64(bits);
 }
 
 static inline uint64_t read_cntfrq(void) {
@@ -44,8 +53,10 @@ static inline uint64_t read_cntvct(void) {
 }
 
 static inline float64x2_t neon_exp_2d(float64x2_t x) {
-    x = vmaxnmq_f64(x, vdupq_n_f64(-708.0));
-    x = vminnmq_f64(x, vdupq_n_f64(709.0));
+    /* IEEE-754 vmaxq/vminq propagate NaN; split-k covers subnormals (-745) and 709.5 -> DBL_MAX,
+     * and naturally overflows to +Inf for x >= 709.7828 (clamped at 710.0) without silent saturation. */
+    x = vmaxq_f64(x, vdupq_n_f64(-747.0));
+    x = vminq_f64(x, vdupq_n_f64(710.0));
     float64x2_t kf = vrndnq_f64(vmulq_f64(x, vdupq_n_f64(INV_LN2)));
     int64x2_t k = vcvtq_s64_f64(kf);
     float64x2_t r = vfmsq_f64(vfmsq_f64(x, kf, vdupq_n_f64(LN2_HI)), kf, vdupq_n_f64(LN2_LO));
@@ -74,8 +85,16 @@ static inline float64x2_t neon_exp_2d(float64x2_t x) {
 }
 
 static inline float64x2_t neon_ln_2d(float64x2_t x) {
+    /* Branchless 2^54 subnormal normalization: exact down to 5e-324 */
+    uint64x2_t is_sub = vcltq_f64(x, vdupq_n_f64(SUBNORM_THRESH));
+    x = vbslq_f64(is_sub, vmulq_f64(x, vdupq_n_f64(TWO_54)), x);
+    int64x2_t e_sub = vandq_s64(vreinterpretq_s64_u64(is_sub), vdupq_n_s64(54));
+
     uint64x2_t xb = vreinterpretq_u64_f64(x);
-    int64x2_t e = vsubq_s64(vreinterpretq_s64_u64(vshrq_n_u64(xb, 52)), vdupq_n_s64(1023));
+    int64x2_t e = vsubq_s64(
+        vsubq_s64(vreinterpretq_s64_u64(vshrq_n_u64(xb, 52)), vdupq_n_s64(1023)),
+        e_sub
+    );
     uint64x2_t mb = vorrq_u64(vandq_u64(xb, vdupq_n_u64(0x000FFFFFFFFFFFFFULL)),
                               vdupq_n_u64(0x3FF0000000000000ULL));
     float64x2_t m = vreinterpretq_f64_u64(mb);
@@ -246,7 +265,8 @@ static double eval_sse_only(
     return vaddvq_f64(vsse);
 }
 
-static int chol_solve(const double buf[10], int fix_b, double lam, double delta[3]) {
+/* Full 3-variable box KKT active-set damped Cholesky solve (act_mask: bit0=qi, bit1=Di, bit2=b). */
+static int chol_solve(const double buf[10], uint32_t act_mask, double lam, double delta[3]) {
     double g0 = buf[1], g1 = buf[2], g2 = buf[3];
     double a00 = buf[4] + lam * (buf[4] > 1e-12 ? buf[4] : 1e-12);
     double a01 = buf[5], a02 = buf[6];
@@ -254,25 +274,22 @@ static int chol_solve(const double buf[10], int fix_b, double lam, double delta[
     double a12 = buf[8];
     double a22 = buf[9] + lam * (buf[9] > 1e-12 ? buf[9] : 1e-12);
 
-    if (a00 <= 1e-30) return 1;
+    if (act_mask & 1U) { a00 = 1.0; a01 = 0.0; a02 = 0.0; g0 = 0.0; }
+    if (act_mask & 2U) { a11 = 1.0; a01 = 0.0; a12 = 0.0; g1 = 0.0; }
+    if (act_mask & 4U) { a22 = 1.0; a02 = 0.0; a12 = 0.0; g2 = 0.0; }
+
+    if (!(a00 > 1e-30)) return 1;
     double l00 = sqrt(a00);
     double l10 = a01 / l00;
     double p1 = a11 - l10 * l10;
-    if (p1 <= 1e-30) return 1;
+    if (!(p1 > 1e-30)) return 1;
     double l11 = sqrt(p1);
-    if (fix_b) {
-        double y0 = -g0 / l00;
-        double y1 = (-g1 - l10 * y0) / l11;
-        delta[1] = y1 / l11;
-        delta[0] = (y0 - l10 * delta[1]) / l00;
-        delta[2] = 0.0;
-        return 0;
-    }
     double l20 = a02 / l00;
     double l21 = (a12 - l20 * l10) / l11;
     double p2 = a22 - l20 * l20 - l21 * l21;
-    if (p2 <= 1e-30) return 1;
+    if (!(p2 > 1e-30)) return 1;
     double l22 = sqrt(p2);
+
     double y0 = -g0 / l00;
     double y1 = (-g1 - l10 * y0) / l11;
     double y2 = (-g2 - l20 * y0 - l21 * y1) / l22;
@@ -286,6 +303,42 @@ static inline double clamp_d(double v, double lo, double hi) {
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
+}
+
+static inline uint32_t kkt_mask_and_cos(
+    const double buf[10], int fix_b,
+    double qi, double Di, double b,
+    double q_min, double q_max, double b_max,
+    double *out_max_cos
+) {
+    uint32_t mask = 0;
+    if ((qi <= q_min && buf[1] > 0.0) || (qi >= q_max && buf[1] < 0.0)) mask |= 1U;
+    if ((Di <= 1e-5 && buf[2] > 0.0) || (Di >= 50.0 && buf[2] < 0.0)) mask |= 2U;
+    if (fix_b || (b <= 0.0 && buf[3] > 0.0) || (b >= b_max && buf[3] < 0.0)) mask |= 4U;
+
+    double sse = buf[0];
+    if (!is_finite_d(sse) || sse < 0.0) {
+        *out_max_cos = NAN;
+        return mask;
+    }
+    double sse_zero = q_max * q_max * 1e-28;
+    if (sse_zero < 1e-30) sse_zero = 1e-30;
+    if (sse <= sse_zero || mask == 7U) {
+        *out_max_cos = 0.0;
+        return mask;
+    }
+    double mc = 0.0;
+    const double gs[3] = { buf[1], buf[2], buf[3] };
+    const double hs[3] = { buf[4], buf[7], buf[9] };
+    for (int j = 0; j < 3; ++j) {
+        if (!(mask & (1U << j))) {
+            double hjj = hs[j] > 1e-30 ? hs[j] : 1e-30;
+            double c = fabs(gs[j]) / sqrt(hjj * sse);
+            if (!(c <= mc)) mc = c; /* propagates NaN! */
+        }
+    }
+    *out_max_cos = mc;
+    return mask;
 }
 
 static void lm_solve(
@@ -310,17 +363,21 @@ static void lm_solve(
     uint32_t iters = 0, conv = 0;
 
     while (iters < max_iter) {
-        iters++;
-        int fix_b_eff = fix_b;
-        if (!fix_b_eff) {
-            if ((b <= 0.0 && buf[3] > 0.0) || (b >= b_max && buf[3] < 0.0)) {
-                fix_b_eff = 1;
-            }
+        double max_cos = 1.0;
+        uint32_t act_mask = kkt_mask_and_cos(buf, fix_b, qi, Di, b, q_min, q_max, b_max, &max_cos);
+        if (max_cos < 1e-8) {
+            conv = 1;
+            break;
         }
+        iters++;
+
         double delta[3];
-        if (chol_solve(buf, fix_b_eff, lam, delta) != 0) {
+        if (chol_solve(buf, act_mask, lam, delta) != 0) {
             lam *= 10.0;
-            if (lam > 1e12) { conv = 1; break; }
+            if (!(lam <= 1e12)) {
+                if (max_cos < 1e-6) conv = 1;
+                break;
+            }
             continue;
         }
         double qi_n = clamp_d(qi + delta[0], q_min, q_max);
@@ -340,15 +397,21 @@ static void lm_solve(
             qi = qi_n; Di = Di_n; b = b_n; sse = sse_n;
             lam *= 0.3;
             if (lam < 1e-12) lam = 1e-12;
-            if (rel_imp < 1e-15 || (rel_imp < tol && max_step < 1e-9)) {
+
+            eval_normals(t, q, n_obs, qi, Di, b, buf);
+            sse = buf[0];
+            double new_cos = 1.0;
+            kkt_mask_and_cos(buf, fix_b, qi, Di, b, q_min, q_max, b_max, &new_cos);
+            if (new_cos < 1e-8 || (rel_imp < tol && max_step < 1e-9 && new_cos < 1e-6)) {
                 conv = 1;
                 break;
             }
-            eval_normals(t, q, n_obs, qi, Di, b, buf);
-            sse = buf[0];
         } else {
             lam *= 10.0;
-            if (lam > 1e12) { conv = 1; break; }
+            if (!(lam <= 1e12)) {
+                if (max_cos < 1e-6) conv = 1;
+                break;
+            }
         }
     }
     *out_qi = qi; *out_Di = Di; *out_b = b; *out_sse = sse;
@@ -390,7 +453,7 @@ static void compute_eur(
     double *eur_h, double *eur_inf, double *t_switch
 ) {
     double t_s, q_s, D_term;
-    if (b <= 1e-9) {
+    if (b <= 1e-15) {
         t_s = 0.0; q_s = qi; D_term = Di > d_min ? Di : d_min;
     } else if (d_min <= 0.0) {
         t_s = 1e30; q_s = 0.0; D_term = Di;
@@ -406,7 +469,7 @@ static void compute_eur(
     double t_e = horizon - t_s;
     double I_e = t_e > 0.0 ? (q_s / D_term) * (1.0 - scalar_exp(-D_term * t_e)) : 0.0;
     *eur_h = scale_days * (I_h + I_e);
-    if (d_min > 0.0 || b <= 1e-9) {
+    if (d_min > 0.0 || b <= 1e-15) {
         *eur_inf = scale_days * (eur_hyp_integral(qi, Di, b, t_s) + q_s / D_term);
     } else if (b < 1.0) {
         *eur_inf = scale_days * qi / (Di * (1.0 - b));
@@ -425,16 +488,16 @@ static void compute_se(const double buf[10], uint32_t n_obs, double se[3]) {
     if (h22 > m) m = h22;
     if (1e-12 > m) m = 1e-12;
     double ptol = m * 1e-18;
-    if (h00 <= ptol) { se[0] = se[1] = se[2] = 0.0; return; }
+    if (!(h00 > ptol)) { se[0] = se[1] = se[2] = 0.0; return; }
     double l00 = sqrt(h00);
     double l10 = h01 / l00;
     double p1 = h11 - l10 * l10;
-    if (p1 <= ptol) { se[0] = se[1] = se[2] = 0.0; return; }
+    if (!(p1 > ptol)) { se[0] = se[1] = se[2] = 0.0; return; }
     double l11 = sqrt(p1);
     double l20 = h02 / l00;
     double l21 = (h12 - l20 * l10) / l11;
     double p2 = h22 - l20 * l20 - l21 * l21;
-    if (p2 <= ptol) { se[0] = se[1] = se[2] = 0.0; return; }
+    if (!(p2 > ptol)) { se[0] = se[1] = se[2] = 0.0; return; }
     double l22 = sqrt(p2);
 
     double m00 = 1.0 / l00;
@@ -447,6 +510,15 @@ static void compute_se(const double buf[10], uint32_t n_obs, double se[3]) {
     se[0] = sqrt((m00 * m00 + m10 * m10 + m20 * m20) * s2);
     se[1] = sqrt((m11 * m11 + m21 * m21) * s2);
     se[2] = sqrt((m22 * m22) * s2);
+}
+
+static int check_output_finite(const uint8_t *out_ptr, size_t out_size) {
+    size_t n_words = (out_size - 64) / 8;
+    const uint64_t *words = (const uint64_t *)(out_ptr + 64);
+    for (size_t i = 0; i < n_words; ++i) {
+        if (!is_finite_u64(words[i])) return 0;
+    }
+    return 1;
 }
 
 typedef struct __attribute__((packed)) {
@@ -478,82 +550,120 @@ int main(int argc, char **argv) {
     struct stat st_in;
     if (fstat(fd_in, &st_in) != 0 || st_in.st_size < 64) { close(fd_in); return 2; }
     size_t in_size = (size_t)st_in.st_size;
-    const uint8_t *in_ptr = mmap(NULL, in_size, PROT_READ, MAP_PRIVATE, fd_in, 0);
-    if (in_ptr == MAP_FAILED) { close(fd_in); return 2; }
+
+    /* Private anonymous read-copy buffer: immune to concurrent writes & SIGBUS truncation */
+    uint8_t *in_buf = mmap(NULL, in_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (in_buf == MAP_FAILED) { close(fd_in); return 2; }
+    size_t got = 0;
+    while (got < in_size) {
+        ssize_t n = read(fd_in, in_buf + got, in_size - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            munmap(in_buf, in_size); close(fd_in); return 2;
+        }
+        if (n == 0) { munmap(in_buf, in_size); close(fd_in); return 2; }
+        got += (size_t)n;
+    }
+    const uint8_t *in_ptr = in_buf;
 
     ArpsInHdr hdr;
     memcpy(&hdr, in_ptr, 64);
-    if (hdr.magic != MAGIC_IN || hdr.version != 1 || hdr.mode > 3) return 3;
-    if (hdr.n_wells == 0) return 4;
+    if (hdr.magic != MAGIC_IN || hdr.version != 1 || hdr.mode > 3) {
+        munmap(in_buf, in_size); close(fd_in); return 3;
+    }
+    if (hdr.n_wells == 0) {
+        munmap(in_buf, in_size); close(fd_in); return 4;
+    }
 
     size_t expected_in = 0, out_size = 0;
     if (hdr.mode == 0) {
         if (hdr.n_wells > 1000000U || hdr.total_obs == 0 || hdr.total_obs > 50000000U ||
-            hdr.max_iter == 0 || hdr.max_iter > 500U) return 4;
+            hdr.max_iter == 0 || hdr.max_iter > 500U) { munmap(in_buf, in_size); close(fd_in); return 4; }
         expected_in = 64ULL + (uint64_t)hdr.n_wells * 16ULL + (uint64_t)hdr.total_obs * 16ULL;
-        if (expected_in != in_size) return 4;
+        if (expected_in != in_size) { munmap(in_buf, in_size); close(fd_in); return 4; }
         out_size = 64ULL + (uint64_t)hdr.n_wells * 192ULL;
         if (!is_finite_d(hdr.d_min) || !is_finite_d(hdr.horizon_yr) ||
-            !is_finite_d(hdr.b_max) || !is_finite_d(hdr.tol)) return 5;
+            !is_finite_d(hdr.b_max) || !is_finite_d(hdr.tol)) { munmap(in_buf, in_size); close(fd_in); return 5; }
         if (hdr.d_min < 0.0 || hdr.horizon_yr <= 0.0 || hdr.b_max <= 0.0 ||
-            hdr.b_max > 5.0 || hdr.tol <= 0.0) return 4;
+            hdr.b_max > 5.0 || hdr.tol <= 0.0) { munmap(in_buf, in_size); close(fd_in); return 4; }
         const WellDesc0 *descs = (const WellDesc0 *)(in_ptr + 64);
+        uint64_t running_off = 0;
         for (uint32_t w = 0; w < hdr.n_wells; ++w) {
-            if (descs[w].n_obs < 4 || (uint64_t)descs[w].obs_off + descs[w].n_obs > hdr.total_obs) return 4;
-            if (!is_finite_d(descs[w].scale_days) || descs[w].scale_days <= 0.0) return 5;
+            if (descs[w].n_obs < 4 || (uint64_t)descs[w].obs_off != running_off) {
+                munmap(in_buf, in_size); close(fd_in); return 4;
+            }
+            running_off += descs[w].n_obs;
+            if (running_off > hdr.total_obs) { munmap(in_buf, in_size); close(fd_in); return 4; }
+            if (!is_finite_d(descs[w].scale_days) || descs[w].scale_days <= 0.0) {
+                munmap(in_buf, in_size); close(fd_in); return 5;
+            }
         }
+        if (running_off != hdr.total_obs) { munmap(in_buf, in_size); close(fd_in); return 4; }
         const double *t_all = (const double *)(in_ptr + 64 + (size_t)hdr.n_wells * 16);
         const double *q_all = t_all + hdr.total_obs;
         for (uint32_t i = 0; i < hdr.total_obs; ++i) {
-            if (!is_finite_d(t_all[i]) || t_all[i] < 0.0) return 5;
-            if (!is_finite_d(q_all[i]) || q_all[i] <= 0.0) return 5;
+            if (!is_finite_d(t_all[i]) || t_all[i] < 0.0) { munmap(in_buf, in_size); close(fd_in); return 5; }
+            if (!is_finite_d(q_all[i]) || q_all[i] <= 0.0) { munmap(in_buf, in_size); close(fd_in); return 5; }
         }
     } else if (hdr.mode == 1) {
-        if (hdr.n_wells > 1000000U || hdr.total_obs == 0 || hdr.total_obs > 50000000U) return 4;
+        if (hdr.n_wells > 1000000U || hdr.total_obs == 0 || hdr.total_obs > 50000000U) {
+            munmap(in_buf, in_size); close(fd_in); return 4;
+        }
         expected_in = 64ULL + (uint64_t)hdr.n_wells * 40ULL + (uint64_t)hdr.total_obs * 16ULL;
-        if (expected_in != in_size) return 4;
+        if (expected_in != in_size) { munmap(in_buf, in_size); close(fd_in); return 4; }
         out_size = 64ULL + (uint64_t)hdr.total_obs * 40ULL + (uint64_t)hdr.n_wells * 24ULL;
         if (!is_finite_d(hdr.d_min) || !is_finite_d(hdr.horizon_yr) ||
-            !is_finite_d(hdr.b_max) || !is_finite_d(hdr.tol)) return 5;
+            !is_finite_d(hdr.b_max) || !is_finite_d(hdr.tol)) { munmap(in_buf, in_size); close(fd_in); return 5; }
         if (hdr.d_min < 0.0 || hdr.horizon_yr <= 0.0 || hdr.b_max <= 0.0 ||
-            hdr.b_max > 5.0 || hdr.tol <= 0.0) return 4;
+            hdr.b_max > 5.0 || hdr.tol <= 0.0) { munmap(in_buf, in_size); close(fd_in); return 4; }
         const WellDesc1 *descs = (const WellDesc1 *)(in_ptr + 64);
+        uint64_t running_off = 0;
         for (uint32_t w = 0; w < hdr.n_wells; ++w) {
-            if (descs[w].n_obs == 0 || (uint64_t)descs[w].obs_off + descs[w].n_obs > hdr.total_obs) return 4;
+            if (descs[w].n_obs == 0 || (uint64_t)descs[w].obs_off != running_off) {
+                munmap(in_buf, in_size); close(fd_in); return 4;
+            }
+            running_off += descs[w].n_obs;
+            if (running_off > hdr.total_obs) { munmap(in_buf, in_size); close(fd_in); return 4; }
             if (!is_finite_d(descs[w].qi) || descs[w].qi <= 0.0 ||
                 !is_finite_d(descs[w].Di) || descs[w].Di <= 0.0 ||
                 !is_finite_d(descs[w].b) || descs[w].b < 0.0 ||
-                !is_finite_d(descs[w].scale_days) || descs[w].scale_days <= 0.0) return 5;
+                !is_finite_d(descs[w].scale_days) || descs[w].scale_days <= 0.0) {
+                munmap(in_buf, in_size); close(fd_in); return 5;
+            }
         }
+        if (running_off != hdr.total_obs) { munmap(in_buf, in_size); close(fd_in); return 4; }
         const double *t_all = (const double *)(in_ptr + 64 + (size_t)hdr.n_wells * 40);
         const double *q_all = t_all + hdr.total_obs;
         for (uint32_t i = 0; i < hdr.total_obs; ++i) {
-            if (!is_finite_d(t_all[i]) || t_all[i] < 0.0) return 5;
-            if (!is_finite_d(q_all[i]) || q_all[i] <= 0.0) return 5;
+            if (!is_finite_d(t_all[i]) || t_all[i] < 0.0) { munmap(in_buf, in_size); close(fd_in); return 5; }
+            if (!is_finite_d(q_all[i]) || q_all[i] <= 0.0) { munmap(in_buf, in_size); close(fd_in); return 5; }
         }
     } else {
-        if (hdr.n_wells > 10000000U) return 4;
+        if (hdr.n_wells > 10000000U) { munmap(in_buf, in_size); close(fd_in); return 4; }
         expected_in = 64ULL + (uint64_t)hdr.n_wells * 8ULL;
-        if (expected_in != in_size) return 4;
+        if (expected_in != in_size) { munmap(in_buf, in_size); close(fd_in); return 4; }
         out_size = expected_in;
         const double *x = (const double *)(in_ptr + 64);
         for (uint32_t i = 0; i < hdr.n_wells; ++i) {
-            if (!is_finite_d(x[i])) return 5;
-            if (hdr.mode == 3 && x[i] <= 0.0) return 5;
+            if (!is_finite_d(x[i])) { munmap(in_buf, in_size); close(fd_in); return 5; }
+            if (hdr.mode == 3 && x[i] <= 0.0) { munmap(in_buf, in_size); close(fd_in); return 5; }
         }
     }
 
     int fd_out = open(argv[2], O_RDWR | O_CREAT, 0644);
-    if (fd_out < 0) return 7;
+    if (fd_out < 0) { munmap(in_buf, in_size); close(fd_in); return 7; }
     struct stat st_out;
-    if (fstat(fd_out, &st_out) != 0) { close(fd_out); return 7; }
+    if (fstat(fd_out, &st_out) != 0) { close(fd_out); munmap(in_buf, in_size); close(fd_in); return 7; }
     if (st_in.st_dev == st_out.st_dev && st_in.st_ino == st_out.st_ino) {
-        close(fd_out); close(fd_in);
+        close(fd_out); munmap(in_buf, in_size); close(fd_in);
         return 6;
     }
-    if (ftruncate(fd_out, (off_t)out_size) != 0) { close(fd_out); return 7; }
+    if (ftruncate(fd_out, (off_t)out_size) != 0) { close(fd_out); munmap(in_buf, in_size); close(fd_in); return 7; }
     uint8_t *out_ptr = mmap(NULL, out_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd_out, 0);
-    if (out_ptr == MAP_FAILED) { close(fd_out); return 7; }
+    if (out_ptr == MAP_FAILED) { close(fd_out); munmap(in_buf, in_size); close(fd_in); return 7; }
+
+    /* Zero-fill & pre-touch all output pages identically across all 3 binaries before timer */
+    memset(out_ptr, 0, out_size);
 
     uint64_t total_iters = 0, n_b_ge_1 = 0, n_switched = 0;
     uint32_t n_conv = 0;
@@ -699,6 +809,9 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Post-compute IEEE-754 0x7FF output finiteness guard across EVERY output field */
+    int finite_ok = check_output_finite(out_ptr, out_size);
+
     uint64_t ticks = read_cntvct() - t0;
     ArpsOutHdr oh = {
         MAGIC_OUT, 1, hdr.mode, hdr.n_wells,
@@ -707,9 +820,10 @@ int main(int argc, char **argv) {
     };
     memcpy(out_ptr, &oh, 64);
 
-    munmap(out_ptr, out_size);
-    munmap((void *)in_ptr, in_size);
-    close(fd_out);
-    close(fd_in);
-    return 0;
+    int rc = finite_ok ? 0 : 7;
+    if (munmap(out_ptr, out_size) != 0) rc = 7;
+    if (munmap(in_buf, in_size) != 0) rc = 7;
+    if (close(fd_out) != 0) rc = 7;
+    if (close(fd_in) != 0) rc = 7;
+    return rc;
 }

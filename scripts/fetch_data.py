@@ -8,18 +8,20 @@ missing, empty, or mismatched `data/manifest.json`.
 from __future__ import annotations
 
 import argparse
+import calendar
 import csv
 import gzip
 import hashlib
 import io
 import json
 import math
+import statistics
 import struct
 import sys
 import urllib.request
 import zipfile
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,7 +39,7 @@ DEFAULT_D_MIN = 0.06       # 6%/yr Modified-Hyperbolic terminal decline guard
 DEFAULT_HORIZON = 30.0     # 30-year EUR horizon
 DEFAULT_B_MAX = 2.0        # Physical hyperbolic b-factor upper bound
 DEFAULT_TOL = 1e-12        # Levenberg-Marquardt convergence tolerance
-DEFAULT_MAX_ITER = 80
+DEFAULT_MAX_ITER = 120
 MIN_POST_PEAK_MONTHS = 24
 MAX_POST_PEAK_MONTHS = 120
 MIN_PEAK_RATE_MCFD = 10.0  # Exclude trace/venting noise (<10 MCF/day peak)
@@ -47,6 +49,16 @@ DEEPWATER_AREAS = {
     "AC", "AT", "DC", "EB", "GB", "GC", "KC", "LL", "MC", "VK", "WR",
     "EW", "LU", "NG", "NH",
 }
+
+EXPECTED_PINNED_FILES = {
+    "data/arps_input.bin",
+    "data/bsee_ogora_gas_wells.csv.gz",
+    "data/wells_meta.json",
+    "data/price_response_series.json",
+    "data/fred_mhhngsp.csv",
+    "data/fred_mcoilwtico.csv",
+}
+EXPECTED_RAW_ARCHIVES = {f"data/raw/ogora{y}delimit.zip" for y in BSEE_YEARS}
 
 
 def sha256_file(path: Path) -> str:
@@ -134,16 +146,36 @@ def fetch_and_build(force_download: bool = False) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     RAW_DIR.mkdir(parents=True, exist_ok=True)
 
+    # Compare existing upstream archives & FRED files against prior manifest pins before rebuilding
+    old_manifest: dict = {}
+    if MANIFEST_PATH.exists():
+        try:
+            old_manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            old_manifest = {}
+    old_raw_pins = old_manifest.get("upstream_raw_archives", {})
+    old_file_pins = old_manifest.get("files", {})
+
     raw_records: dict[str, dict] = {}
     for y in BSEE_YEARS:
+        rel = f"data/raw/ogora{y}delimit.zip"
         zp = RAW_DIR / f"ogora{y}delimit.zip"
         url = BSEE_URL_TMPL.format(year=y)
         if force_download or not zp.exists():
             print(f"Downloading {url} ...")
             download_url(url, zp)
-        raw_records[f"data/raw/ogora{y}delimit.zip"] = {
+        actual_sha = sha256_file(zp)
+        old_sha = old_raw_pins.get(rel, {}).get("sha256")
+        if old_sha and actual_sha != old_sha:
+            if not force_download:
+                raise RuntimeError(
+                    f"Upstream archive SHA-256 changed for {rel} without --force: "
+                    f"old={old_sha[:12]}... new={actual_sha[:12]}..."
+                )
+            print(f"  [NOTICE] Upstream archive updated (--force): {rel} ({old_sha[:12]} -> {actual_sha[:12]})")
+        raw_records[rel] = {
             "url": url,
-            "sha256": sha256_file(zp),
+            "sha256": actual_sha,
             "bytes": zp.stat().st_size,
         }
 
@@ -155,6 +187,16 @@ def fetch_and_build(force_download: bool = False) -> None:
     if force_download or not wti_path.exists():
         print(f"Downloading {FRED_MCOILWTICO_URL} ...")
         download_url(FRED_MCOILWTICO_URL, wti_path)
+    for rel, fp in (("data/fred_mhhngsp.csv", mhh_path), ("data/fred_mcoilwtico.csv", wti_path)):
+        actual_sha = sha256_file(fp)
+        old_sha = old_file_pins.get(rel, {}).get("sha256")
+        if old_sha and actual_sha != old_sha:
+            if not force_download:
+                raise RuntimeError(
+                    f"Upstream FRED file SHA-256 changed for {rel} without --force: "
+                    f"old={old_sha[:12]}... new={actual_sha[:12]}..."
+                )
+            print(f"  [NOTICE] Upstream FRED file updated (--force): {rel} ({old_sha[:12]} -> {actual_sha[:12]})")
 
     hh_prices = parse_fred_csv(mhh_path, "MHHNGSP")
     wti_prices = parse_fred_csv(wti_path, "MCOILWTICO")
@@ -165,13 +207,14 @@ def fetch_and_build(force_download: bool = False) -> None:
     # 4=PRODUCT_CODE, 5=MON_O_PROD_VOL(BBL), 6=MON_G_PROD_VOL(MCF), 7=MON_WTR_PROD_VOL(BBL),
     # 8=API_WELL_NUMBER, 9=WELL_STAT_CD, 10=AREA_BLOCK, 11=OPERATOR_NUM,
     # 12=OPERATOR_NAME, 13=FIELD_NAME_CODE, 14=INJECTION_VOLUME, 15=PROD_INTERVAL_CD,
-    # 16=FIRST_PROD_DATE(YYYYMMDD)
+    # 16=FIRST_PROD_DATE(YYYYMMDD, defined by BSEE at LEASE level)
     by_comp: dict[tuple[str, str], dict[int, tuple[int, int, int, int]]] = defaultdict(dict)
     comp_info: dict[tuple[str, str], dict] = {}
     monthly_agg: dict[str, dict[str, float]] = defaultdict(
-        lambda: {"gas_mcf": 0.0, "oil_bbl": 0.0, "active_completions": 0, "shutin_completions": 0, "new_first_prod": 0}
+        lambda: {"gas_mcf": 0.0, "oil_bbl": 0.0, "active_completions": 0, "shutin_completions": 0}
     )
-    seen_first_prod: set[tuple[str, str]] = set()
+    seen_active_ym: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    seen_shutin_ym: dict[str, set[tuple[str, str]]] = defaultdict(set)
     total_raw_rows = 0
 
     for y in BSEE_YEARS:
@@ -189,10 +232,16 @@ def fetch_and_build(force_download: bool = False) -> None:
                     ym_str = row[2].strip()
                     if len(ym_str) != 6 or not ym_str.isdigit():
                         continue
+                    yr_i = int(ym_str[:4])
+                    mo_i = int(ym_str[4:6])
+                    if not (1 <= mo_i <= 12):
+                        continue
+                    cal_days = calendar.monthrange(yr_i, mo_i)[1]
                     api = row[8].strip()
                     if not api:
                         continue
-                    days = int(row[3].strip() or "0")
+                    days_raw = int(row[3].strip() or "0")
+                    days = min(days_raw, cal_days) if days_raw > 0 else 0
                     pcode = row[4].strip()
                     oil = int(row[5].strip() or "0")
                     gas = int(row[6].strip() or "0")
@@ -202,30 +251,32 @@ def fetch_and_build(force_download: bool = False) -> None:
                     field = row[13].strip()
                     first_prod = row[16].strip()
 
+                    key = (api, comp)
                     ma = monthly_agg[ym_str]
                     if gas > 0 and days > 0:
                         ma["gas_mcf"] += gas
-                        ma["active_completions"] += 1
-                    elif pcode == "G" and days == 0:
+                        if key not in seen_active_ym[ym_str]:
+                            seen_active_ym[ym_str].add(key)
+                            ma["active_completions"] += 1
+                    elif pcode == "G" and days == 0 and key not in seen_shutin_ym[ym_str]:
+                        seen_shutin_ym[ym_str].add(key)
                         ma["shutin_completions"] += 1
                     if oil > 0 and days > 0:
                         ma["oil_bbl"] += oil
 
-                    key = (api, comp)
-                    if len(first_prod) >= 6 and first_prod[:6] == ym_str and key not in seen_first_prod:
-                        seen_first_prod.add(key)
-                        ma["new_first_prod"] += 1
-
                     if days > 0 and gas > 0:
-                        ym_idx = int(ym_str[:4]) * 12 + (int(ym_str[4:6]) - 1)
+                        ym_idx = yr_i * 12 + (mo_i - 1)
                         prev = by_comp[key].get(ym_idx)
                         if prev is None:
                             by_comp[key][ym_idx] = (gas, oil, days, int(ym_str))
                         else:
+                            # Multi-interval records within the same (API, completion, YYYYMM)
+                            # run concurrently across PROD_INTERVAL_CD; deduplicate days via max
+                            # capped at the exact calendar days of (year, month).
                             by_comp[key][ym_idx] = (
                                 prev[0] + gas,
                                 prev[1] + oil,
-                                min(31, prev[2] + days),
+                                min(cal_days, max(prev[2], days)),
                                 int(ym_str),
                             )
                         if key not in comp_info:
@@ -238,7 +289,7 @@ def fetch_and_build(force_download: bool = False) -> None:
                                 "area_block": area_block,
                                 "field": field,
                                 "operator": operator,
-                                "first_prod_date": first_prod,
+                                "lease_first_prod_date": first_prod,
                                 "water_class": "deepwater" if area in DEEPWATER_AREAS else "shelf",
                             }
 
@@ -259,10 +310,36 @@ def fetch_and_build(force_download: bool = False) -> None:
         if len(post_months) < MIN_POST_PEAK_MONTHS:
             continue
         m0 = post_months[0]
+        m_last = post_months[-1]
         t_vals = [(m - m0) / 12.0 for m in post_months]
         q_vals = [obs_map[m][0] / obs_map[m][2] for m in post_months]
         cum_gas_mcf = sum(obs_map[m][0] for m in post_months)
+
+        # Uptime, missing-month coverage, left-censoring & peak-spike diagnostics
+        span_months = (m_last - m0) + 1
+        missing_months = span_months - len(post_months)
+        total_prod_days = sum(obs_map[m][2] for m in post_months)
+        total_cal_days_obs = sum(
+            calendar.monthrange(obs_map[m][3] // 100, obs_map[m][3] % 100)[1] for m in post_months
+        )
+        total_cal_days_span = sum(
+            calendar.monthrange(ym_i // 12, (ym_i % 12) + 1)[1] for ym_i in range(m0, m_last + 1)
+        )
+        obs_full_uptime_gas_mcf = sum(
+            (obs_map[m][0] / obs_map[m][2])
+            * calendar.monthrange(obs_map[m][3] // 100, obs_map[m][3] % 100)[1]
+            for m in post_months
+        )
+        uptime_obs = total_prod_days / total_cal_days_obs
+        uptime_span = total_prod_days / total_cal_days_span
+        full_uptime_overstmt_pct = 100.0 * (obs_full_uptime_gas_mcf / cum_gas_mcf - 1.0)
+        peak_to_next = q_vals[0] / q_vals[1]
+
         info = comp_info[key]
+        fp = info["lease_first_prod_date"]
+        pre_2016 = bool(len(fp) >= 4 and fp[:4].isdigit() and int(fp[:4]) < 2016)
+        peak_ym_str = str(obs_map[m0][3])
+
         wid = len(selected_wells)
         selected_wells.append({
             "well_id": wid,
@@ -275,11 +352,22 @@ def fetch_and_build(force_download: bool = False) -> None:
             "water_class": info["water_class"],
             "field": info["field"],
             "operator": info["operator"],
-            "first_prod_date": info["first_prod_date"],
-            "peak_ym": str(obs_map[m0][3]),
-            "last_ym": str(obs_map[post_months[-1]][3]),
+            "lease_first_prod_date": fp,
+            "pre_2016_lease_first_prod": pre_2016,
+            "peak_ym": peak_ym_str,
+            "peaks_in_201601": peak_ym_str == "201601",
+            "last_ym": str(obs_map[m_last][3]),
             "n_obs": len(post_months),
+            "span_months": span_months,
+            "missing_months": missing_months,
+            "total_producing_days": total_prod_days,
+            "total_calendar_days_observed": total_cal_days_obs,
+            "total_calendar_days_span": total_cal_days_span,
+            "uptime_ratio_observed": round(uptime_obs, 6),
+            "uptime_ratio_span": round(uptime_span, 6),
+            "observed_full_uptime_overstatement_pct": round(full_uptime_overstmt_pct, 4),
             "peak_rate_mcfd": round(q_peak, 4),
+            "peak_to_next_ratio": round(peak_to_next, 4),
             "cum_post_peak_mcf": cum_gas_mcf,
             "t": t_vals,
             "q": q_vals,
@@ -313,32 +401,64 @@ def fetch_and_build(force_download: bool = False) -> None:
     meta_out = []
     for item in selected_wells:
         meta_out.append({k: v for k, v in item.items() if k not in ("t", "q")})
+
+    total_span_months = sum(m["span_months"] for m in meta_out)
+    tot_prod_days = sum(m["total_producing_days"] for m in meta_out)
+    tot_cal_obs = sum(m["total_calendar_days_observed"] for m in meta_out)
+    tot_cal_span = sum(m["total_calendar_days_span"] for m in meta_out)
+    tot_actual_gas = sum(m["cum_post_peak_mcf"] for m in meta_out)
+    tot_full_uptime_gas = sum(
+        m["cum_post_peak_mcf"] * (1.0 + m["observed_full_uptime_overstatement_pct"] / 100.0)
+        for m in meta_out
+    )
+    overstmts = [m["observed_full_uptime_overstatement_pct"] for m in meta_out]
+    peak_ratios = [m["peak_to_next_ratio"] for m in meta_out]
+
     meta_path = DATA_DIR / "wells_meta.json"
     meta_path.write_text(json.dumps({
         "source": "U.S. Department of the Interior, Bureau of Safety and Environmental Enforcement (BSEE) OGOR-A (2016-2025)",
         "unit_of_observation": "Well-Completion (API_WELL_NUMBER + COMPLETION_NAME), distinct from Lease-level aggregation",
+        "water_class_definition": "Area-prefix proxy (DEEPWATER_AREAS = {AC, AT, DC, EB, EW, GB, GC, KC, LL, LU, MC, NG, NH, VK, WR}), not bathymetric water depth",
         "total_raw_records_parsed": total_raw_rows,
         "qualifying_well_completions": n_wells,
         "total_post_peak_obs": total_obs,
+        "total_span_months": total_span_months,
+        "observed_month_coverage_pct": round(100.0 * total_obs / total_span_months, 2),
         "distinct_api_wells": len({m["api"] for m in meta_out}),
         "distinct_leases": len({m["lease"] for m in meta_out}),
         "primary_gas_count": sum(1 for m in meta_out if m["product_code"] == "G"),
         "associated_gas_oil_count": sum(1 for m in meta_out if m["product_code"] == "O"),
         "deepwater_count": sum(1 for m in meta_out if m["water_class"] == "deepwater"),
         "shelf_count": sum(1 for m in meta_out if m["water_class"] == "shelf"),
+        "uptime_diagnostics": {
+            "aggregate_uptime_ratio_observed_months": round(tot_prod_days / tot_cal_obs, 6),
+            "aggregate_uptime_ratio_full_span": round(tot_prod_days / tot_cal_span, 6),
+            "aggregate_full_uptime_overstatement_pct": round(100.0 * (tot_full_uptime_gas / tot_actual_gas - 1.0), 2),
+            "median_well_full_uptime_overstatement_pct": round(statistics.median(overstmts), 2),
+            "wells_full_uptime_overstatement_gt_25pct": sum(1 for x in overstmts if x > 25.0),
+        },
+        "left_censoring_and_spike_diagnostics": {
+            "pre_2016_lease_first_prod_count": sum(1 for m in meta_out if m["pre_2016_lease_first_prod"]),
+            "pre_2016_lease_first_prod_pct": round(100.0 * sum(1 for m in meta_out if m["pre_2016_lease_first_prod"]) / n_wells, 2),
+            "peaks_in_201601_count": sum(1 for m in meta_out if m["peaks_in_201601"]),
+            "median_peak_to_next_ratio": round(statistics.median(peak_ratios), 4),
+            "wells_peak_to_next_gt_1_5x": sum(1 for x in peak_ratios if x > 1.5),
+        },
         "selection_criteria": {
             "years": f"{BSEE_YEARS[0]}-{BSEE_YEARS[-1]}",
             "min_post_peak_months": MIN_POST_PEAK_MONTHS,
             "max_post_peak_months": MAX_POST_PEAK_MONTHS,
             "min_peak_rate_mcfd": MIN_PEAK_RATE_MCFD,
-            "rate_definition": "MON_G_PROD_VOL (MCF) / DAYS_ON_PROD = producing-day rate (MCF/day)",
+            "rate_definition": "MON_G_PROD_VOL (MCF) / deduplicated DAYS_ON_PROD (capped by calendar.monthrange(year, month)[1]) = producing-day rate (MCF/day)",
             "d_min_yr": DEFAULT_D_MIN,
             "horizon_yr": DEFAULT_HORIZON,
+            "max_iter": DEFAULT_MAX_ITER,
         },
         "wells": meta_out,
     }, indent=2) + "\n", encoding="utf-8")
 
     # Write aligned monthly production vs FRED Henry Hub & WTI spot price series (2016-01..2025-12)
+    # Note: lease-level FIRST_PROD_DATE is intentionally omitted from monthly completion counts.
     price_rows = []
     for ym in sorted(monthly_agg.keys()):
         if not (201601 <= int(ym) <= 202512):
@@ -350,7 +470,6 @@ def fetch_and_build(force_download: bool = False) -> None:
             "oil_mmbbl": round(ma["oil_bbl"] / 1e6, 4),
             "active_gas_completions": ma["active_completions"],
             "shutin_primary_gas_completions": ma["shutin_completions"],
-            "new_first_prod_completions": ma["new_first_prod"],
             "henry_hub_usd_mmbtu": hh_prices.get(ym),
             "wti_usd_bbl": wti_prices.get(ym),
         })
@@ -366,18 +485,11 @@ def fetch_and_build(force_download: bool = False) -> None:
         "months": price_rows,
     }, indent=2) + "\n", encoding="utf-8")
 
-    # Pin all committed files in immutable manifest.json
-    pinned_files = [
-        "data/arps_input.bin",
-        "data/bsee_ogora_gas_wells.csv.gz",
-        "data/wells_meta.json",
-        "data/price_response_series.json",
-        "data/fred_mhhngsp.csv",
-        "data/fred_mcoilwtico.csv",
-    ]
+    # Pin all 6 committed files + 10 raw archives in immutable manifest.json
+    pinned_files = sorted(EXPECTED_PINNED_FILES)
     manifest = {
         "schema_version": 1,
-        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sources": {
             "bsee_ogora_schema": "https://www.data.bsee.gov/Main/HtmlPage.aspx?page=ogora",
             "bsee_ogora_years": f"{BSEE_YEARS[0]}-{BSEE_YEARS[-1]}",
@@ -391,7 +503,7 @@ def fetch_and_build(force_download: bool = False) -> None:
             }
             for rel in pinned_files
         },
-        "upstream_raw_archives": raw_records,
+        "upstream_raw_archives": {k: raw_records[k] for k in sorted(raw_records.keys())},
     }
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Built real dataset: {n_wells} well-completions ({len({m['api'] for m in meta_out})} distinct API wells, {len({m['lease'] for m in meta_out})} leases), {total_obs} post-peak obs.")
@@ -406,14 +518,36 @@ def verify_manifest() -> int:
         return 1
     try:
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
         print(f"FAIL: invalid JSON in {MANIFEST_PATH}: {exc}", file=sys.stderr)
         return 1
+
     files = manifest.get("files")
-    if not isinstance(files, dict) or len(files) == 0:
-        print("FAIL: manifest has empty or missing 'files' table", file=sys.stderr)
+    if not isinstance(files, dict) or set(files.keys()) != EXPECTED_PINNED_FILES:
+        got = set(files.keys()) if isinstance(files, dict) else set()
+        missing = sorted(EXPECTED_PINNED_FILES - got)
+        extra = sorted(got - EXPECTED_PINNED_FILES)
+        print(
+            f"FAIL: manifest 'files' key set mismatch (expected exact 6 files): "
+            f"missing={missing}, extra={extra}",
+            file=sys.stderr,
+        )
         return 1
-    for rel, info in files.items():
+
+    raw_archives = manifest.get("upstream_raw_archives")
+    if not isinstance(raw_archives, dict) or set(raw_archives.keys()) != EXPECTED_RAW_ARCHIVES:
+        got = set(raw_archives.keys()) if isinstance(raw_archives, dict) else set()
+        missing = sorted(EXPECTED_RAW_ARCHIVES - got)
+        extra = sorted(got - EXPECTED_RAW_ARCHIVES)
+        print(
+            f"FAIL: manifest 'upstream_raw_archives' key set mismatch (expected exact 10 archives): "
+            f"missing={missing}, extra={extra}",
+            file=sys.stderr,
+        )
+        return 1
+
+    for rel in sorted(EXPECTED_PINNED_FILES):
+        info = files[rel]
         p = ROOT / rel
         if not p.exists():
             print(f"FAIL: missing pinned file {rel}", file=sys.stderr)
@@ -430,15 +564,30 @@ def verify_manifest() -> int:
                 file=sys.stderr,
             )
             return 1
-    # Also verify any raw archive present locally matches upstream pin
-    for rel, info in manifest.get("upstream_raw_archives", {}).items():
+
+    for rel in sorted(EXPECTED_RAW_ARCHIVES):
+        info = raw_archives[rel]
         p = ROOT / rel
-        if p.exists():
-            actual_sha = sha256_file(p)
-            if actual_sha != info.get("sha256"):
-                print(f"FAIL: raw archive mismatch for {rel}", file=sys.stderr)
-                return 1
-    print(f"PASS: verified {len(files)} pinned files against {MANIFEST_PATH.name}")
+        if not p.exists():
+            print(f"FAIL: missing pinned raw archive {rel}", file=sys.stderr)
+            return 1
+        expected_sha = info.get("sha256", "")
+        expected_bytes = info.get("bytes", -1)
+        actual_sha = sha256_file(p)
+        actual_bytes = p.stat().st_size
+        if not expected_sha or actual_sha != expected_sha or actual_bytes != expected_bytes:
+            print(
+                f"FAIL: raw archive mismatch for {rel}: "
+                f"expected ({expected_sha[:12]}..., {expected_bytes} B), "
+                f"got ({actual_sha[:12]}..., {actual_bytes} B)",
+                file=sys.stderr,
+            )
+            return 1
+
+    print(
+        f"PASS: verified exact {len(EXPECTED_PINNED_FILES)} pinned files + "
+        f"{len(EXPECTED_RAW_ARCHIVES)} raw BSEE archives against {MANIFEST_PATH.name}"
+    )
     return 0
 
 

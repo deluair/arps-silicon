@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_utc": "2026-12-24T15:12:35Z",
+  "generated_utc": "2026-12-24T15:35:35Z",
   "sources": {
     "bsee_ogora_schema": "https://www.data.bsee.gov/Main/HtmlPage.aspx?page=ogora",
     "bsee_ogora_years": "2016-2025",
@@ -9,28 +9,28 @@
   },
   "files": {
     "data/arps_input.bin": {
-      "sha256": "698a9eac76e4140c886eae1fd4bdf8cdaaa0d52d2f0b2adc8d4ec8ff38756a9e",
-      "bytes": 2546528
+      "sha256": "c1a8b8df66bdf28e271248cc6d8c3004a2a587f9f5c978c7a99c02e19d032430",
+      "bytes": 2543152
     },
     "data/bsee_ogora_gas_wells.csv.gz": {
-      "sha256": "e1bd422ecf0cffc3120a237931904bc02febab653c5443ada22a9dcfc4eeeea3",
-      "bytes": 2395240
+      "sha256": "72cc8950dcc60abfebc9750306fcbbf9ea699b2fed139440d5364bf744dc2578",
+      "bytes": 2392920
     },
-    "data/wells_meta.json": {
-      "sha256": "5cd371644356336ca01618397d6464fe10eb51e88ee51a5c4b1a00aa3837d478",
-      "bytes": 1235353
-    },
-    "data/price_response_series.json": {
-      "sha256": "aea24a2079726107c0764cfaddfe6c50310344fb70e872c12e14f9369ed7a902",
-      "bytes": 33188
+    "data/fred_mcoilwtico.csv": {
+      "sha256": "af337e7ccdbfac34dc100f2d13e9b9af38635c30d00cf159758a20204bf293f5",
+      "bytes": 8407
     },
     "data/fred_mhhngsp.csv": {
       "sha256": "34cdab79ba94379851333e695d783bc786fdc6fc166651ca7af3f12ade902bea",
       "bytes": 5777
     },
-    "data/fred_mcoilwtico.csv": {
-      "sha256": "af337e7ccdbfac34dc100f2d13e9b9af38635c30d00cf159758a20204bf293f5",
-      "bytes": 8407
+    "data/price_response_series.json": {
+      "sha256": "f9b35c52410f14df7b76a60603ea9153c037d048307a8ef96218c77b0052ae40",
+      "bytes": 28440
+    },
+    "data/wells_meta.json": {
+      "sha256": "e53bbc87a7deda0cb1df07afcdc953619e97db976b4091ae164769a2247a44c5",
+      "bytes": 2337606
     }
   },
   "upstream_raw_archives": {

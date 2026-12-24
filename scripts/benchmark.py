@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import platform
 import statistics
 import struct
@@ -13,11 +14,11 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
-from scipy.stats import pearsonr, spearmanr
+from scipy.stats import norm, pearsonr, spearmanr
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "baselines" / "python"))
@@ -54,6 +55,36 @@ def ticks_to_ns_safe(ticks: int, cntfrq: int) -> int:
     return (ticks // cntfrq) * 1_000_000_000 + ((ticks % cntfrq) * 1_000_000_000) // cntfrq
 
 
+def newey_west_ols(x: np.ndarray, y: np.ndarray, max_lag: int = 4) -> dict:
+    """Simple OLS y = a + b*x with Newey-West (1987) Bartlett-kernel HAC SEs."""
+    n = len(x)
+    X = np.column_stack((np.ones(n), x))
+    XtX_inv = np.linalg.inv(X.T @ X)
+    beta = XtX_inv @ (X.T @ y)
+    u = y - X @ beta
+    # Meat matrix S = sum_{l=-L}^L w_l * Gamma_l
+    Xu = X * u[:, None]
+    S = Xu.T @ Xu
+    for lag in range(1, max_lag + 1):
+        w = 1.0 - lag / (max_lag + 1.0)
+        G = Xu[lag:].T @ Xu[:-lag]
+        S = S + w * (G + G.T)
+    V = XtX_inv @ S @ XtX_inv
+    # Finite-sample degrees-of-freedom adjustment n / (n - 2)
+    V *= n / (n - 2)
+    se_b = float(math.sqrt(V[1, 1]))
+    t_b = float(beta[1] / se_b) if se_b > 0 else 0.0
+    p_b = float(2.0 * norm.sf(abs(t_b)))
+    return {
+        "n_obs": n,
+        "max_lag": max_lag,
+        "slope": round(float(beta[1]), 6),
+        "hac_se": round(se_b, 6),
+        "hac_t": round(t_b, 4),
+        "hac_p": round(p_b, 4),
+    }
+
+
 def run_binary_once(bin_path: Path, in_path: Path, out_path: Path) -> dict:
     t0 = time.perf_counter_ns()
     r = subprocess.run([str(bin_path), str(in_path), str(out_path)], check=False)
@@ -83,7 +114,7 @@ def run_binary_once(bin_path: Path, in_path: Path, out_path: Path) -> dict:
 def cpu_brand() -> str:
     try:
         return subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return platform.processor() or platform.machine()
 
 
@@ -97,24 +128,31 @@ def analyze_empirical_fits(fits_arr: np.ndarray, meta: dict, price_data: dict, h
     b = fits_arr[:, 2]
     rmse = fits_arr[:, 3]
     r2 = fits_arr[:, 4]
-    eur30_bcf = fits_arr[:, 5] / 1e6     # MCF -> BCF
+    eur30_bcf = fits_arr[:, 5] / 1e6     # MCF -> BCF (full-uptime 365.25 d/yr idealized)
     eurinf_bcf = fits_arr[:, 6] / 1e6    # MCF -> BCF
     t_sw = fits_arr[:, 7]
     exp_eur30_bcf = fits_arr[:, 15] / 1e6
     harm_eur30_bcf = fits_arr[:, 19] / 1e6
     conv = fits_arr[:, 21] == 1.0
+    unconv = ~conv
     ms_imp = fits_arr[:, 22] == 1.0
-    b_ge_1 = b >= 1.0
+
+    uptime_obs = np.array([w["uptime_ratio_observed"] for w in wells_meta], dtype=np.float64)
+    uptime_span = np.array([w["uptime_ratio_span"] for w in wells_meta], dtype=np.float64)
+    cum_post_peak_bcf = np.array([w["cum_post_peak_mcf"] / 1e6 for w in wells_meta], dtype=np.float64)
+
+    eur30_up_obs_bcf = eur30_bcf * uptime_obs
+    eur30_up_span_bcf = eur30_bcf * uptime_span
 
     # Compare 30-yr EUR WITH D_min=6%/yr guard vs UNGUARDED pure hyperbolic (d_min=0)
     unguarded_eur30_bcf = np.array([
         compute_eur_py(float(qi[i]), float(Di[i]), float(b[i]), 0.0, hdr["horizon_yr"], 365.25)[0] / 1e6
         for i in range(n)
     ])
-    guard_delta_bcf = unguarded_eur30_bcf - eur30_bcf
-    guard_pct_reduction_total = 100.0 * float(np.sum(guard_delta_bcf)) / float(np.sum(unguarded_eur30_bcf))
+    guard_delta_conv = unguarded_eur30_bcf[conv] - eur30_bcf[conv]
+    guard_pct_reduction_conv = 100.0 * float(np.sum(guard_delta_conv)) / float(np.sum(unguarded_eur30_bcf[conv]))
 
-    # Pick a clean illustrative primary-gas well with high R^2, b > 1.0, and switch within 30 yr for chart panel C
+    # Pick a clean illustrative primary-gas converged well with high R^2, b > 1.0, and switch within 30 yr
     cand = [
         i for i in range(n)
         if wells_meta[i]["product_code"] == "G"
@@ -132,18 +170,23 @@ def analyze_empirical_fits(fits_arr: np.ndarray, meta: dict, price_data: dict, h
     showcase_idx = max(cand, key=lambda i: (r2[i], wells_meta[i]["n_obs"])) if cand else 0
 
     def group_stats(mask: np.ndarray) -> dict:
-        cnt = int(np.sum(mask))
+        m_conv = mask & conv
+        cnt_all = int(np.sum(mask))
+        cnt_conv = int(np.sum(m_conv))
         return {
-            "count": cnt,
-            "median_qi_mcfd": round(float(np.median(qi[mask])), 2),
-            "median_Di_yr": round(float(np.median(Di[mask])), 4),
-            "median_b": round(float(np.median(b[mask])), 4),
-            "p25_b": round(float(np.percentile(b[mask], 25)), 4),
-            "p75_b": round(float(np.percentile(b[mask], 75)), 4),
-            "share_b_ge_1_pct": round(100.0 * float(np.mean(b[mask] >= 1.0)), 2),
-            "median_r2": round(float(np.median(r2[mask])), 4),
-            "median_eur30_bcf": round(float(np.median(eur30_bcf[mask])), 4),
-            "total_eur30_tcf": round(float(np.sum(eur30_bcf[mask])) / 1e3, 4),
+            "count_total": cnt_all,
+            "count_converged": cnt_conv,
+            "median_qi_mcfd": round(float(np.median(qi[m_conv])), 2),
+            "median_Di_yr": round(float(np.median(Di[m_conv])), 4),
+            "median_b": round(float(np.median(b[m_conv])), 4),
+            "p25_b": round(float(np.percentile(b[m_conv], 25)), 4),
+            "p75_b": round(float(np.percentile(b[m_conv], 75)), 4),
+            "share_b_ge_1_pct": round(100.0 * float(np.mean(b[m_conv] >= 1.0)), 2),
+            "median_r2": round(float(np.median(r2[m_conv])), 4),
+            "median_eur30_bcf_full_uptime": round(float(np.median(eur30_bcf[m_conv])), 4),
+            "total_eur30_tcf_converged_full_uptime": round(float(np.sum(eur30_bcf[m_conv])) / 1e3, 4),
+            "total_eur30_tcf_converged_uptime_obs": round(float(np.sum(eur30_up_obs_bcf[m_conv])) / 1e3, 4),
+            "total_eur30_tcf_converged_uptime_span": round(float(np.sum(eur30_up_span_bcf[m_conv])) / 1e3, 4),
         }
 
     is_G = np.array([w["product_code"] == "G" for w in wells_meta])
@@ -151,78 +194,133 @@ def analyze_empirical_fits(fits_arr: np.ndarray, meta: dict, price_data: dict, h
     is_dw = np.array([w["water_class"] == "deepwater" for w in wells_meta])
     is_sh = np.array([w["water_class"] == "shelf" for w in wells_meta])
 
-    # Price-responsiveness cross-check against FRED MHHNGSP (Henry Hub monthly spot price, 2016-2025)
+    # Price-responsiveness descriptive diagnostics (2016-2025):
+    # Levels are strongly autocorrelated -> report lag-1 ACFs + first-differenced Newey-West HAC regressions!
     months = [m for m in price_data["months"] if m.get("henry_hub_usd_mmbtu") is not None]
     hh = np.array([m["henry_hub_usd_mmbtu"] for m in months], dtype=np.float64)
     gas_bcf = np.array([m["gas_bcf"] for m in months], dtype=np.float64)
     shutin_g = np.array([m["shutin_primary_gas_completions"] for m in months], dtype=np.float64)
-    new_fp = np.array([m["new_first_prod_completions"] for m in months], dtype=np.float64)
 
-    r_hh_gas, p_hh_gas = pearsonr(hh, gas_bcf)
-    rho_hh_shutin, p_hh_shutin = spearmanr(hh, shutin_g)
-    # 3-month lagged Henry Hub vs new first-production entries
-    r_hh_new_lag3, p_hh_new_lag3 = spearmanr(hh[:-3], new_fp[3:])
+    acf1_hh = float(pearsonr(hh[:-1], hh[1:])[0])
+    acf1_gas = float(pearsonr(gas_bcf[:-1], gas_bcf[1:])[0])
+    acf1_shutin = float(pearsonr(shutin_g[:-1], shutin_g[1:])[0])
 
-    sw_active = (t_sw > 0.0) & (t_sw < hdr["horizon_yr"])
+    d_hh = np.diff(hh)
+    d_gas = np.diff(gas_bcf)
+    d_shutin = np.diff(shutin_g)
+    d_log_hh = np.diff(np.log(hh))
+    d_log_gas = np.diff(np.log(gas_bcf))
+
+    r_lvl_gas = float(pearsonr(hh, gas_bcf)[0])
+    rho_lvl_shutin = float(spearmanr(hh, shutin_g)[0])
+    r_diff_gas = float(pearsonr(d_hh, d_gas)[0])
+    rho_diff_shutin = float(spearmanr(d_hh, d_shutin)[0])
+
+    nw_dgas_dhh = newey_west_ols(d_hh, d_gas, max_lag=4)
+    nw_dloggas_dloghh = newey_west_ols(d_log_hh, d_log_gas, max_lag=4)
+    nw_dshutin_dhh = newey_west_ols(d_hh, d_shutin, max_lag=4)
+
+    sw_active_conv = conv & (t_sw > 0.0) & (t_sw < hdr["horizon_yr"])
+
+    tot_conv_full = float(np.sum(eur30_bcf[conv])) / 1e3
+    tot_unconv_full = float(np.sum(eur30_bcf[unconv])) / 1e3
+    tot_conv_up_obs = float(np.sum(eur30_up_obs_bcf[conv])) / 1e3
+    tot_conv_up_span = float(np.sum(eur30_up_span_bcf[conv])) / 1e3
+    tot_all_up_obs = float(np.sum(eur30_up_obs_bcf)) / 1e3
+    tot_all_up_span = float(np.sum(eur30_up_span_bcf)) / 1e3
+
+    b_conv = b[conv]
+    exact_b_zero = b_conv <= 1e-12
+    exact_b_two = b_conv >= (hdr["b_max"] - 1e-12)
+    near_b_zero = b_conv <= 0.01
+    near_b_two = b_conv >= (hdr["b_max"] - 0.01)
+    interior_b = (~near_b_zero) & (~near_b_two)
+
     return {
         "n_well_completions": n,
         "n_distinct_api_wells": meta["distinct_api_wells"],
         "n_distinct_leases": meta["distinct_leases"],
         "total_post_peak_obs": meta["total_post_peak_obs"],
+        "total_span_months": meta["total_span_months"],
+        "observed_month_coverage_pct": meta["observed_month_coverage_pct"],
         "converged_count": int(np.sum(conv)),
         "converged_pct": round(100.0 * float(np.mean(conv)), 2),
-        "multistart_improved_count": int(np.sum(ms_imp)),
-        "multistart_improved_pct": round(100.0 * float(np.mean(ms_imp)), 2),
+        "unconverged_count": int(np.sum(unconv)),
+        "multistart_improved_count_all": int(np.sum(ms_imp)),
+        "multistart_improved_count_converged": int(np.sum(ms_imp & conv)),
+        "multistart_improved_pct_converged": round(100.0 * float(np.sum(ms_imp & conv)) / int(np.sum(conv)), 2),
+        "wells_eur_inf_below_cum_post_peak_converged": int(np.sum(conv & (eurinf_bcf < cum_post_peak_bcf))),
+        "uptime_diagnostics": meta["uptime_diagnostics"],
+        "left_censoring_and_spike_diagnostics": meta["left_censoring_and_spike_diagnostics"],
         "b_factor_distribution": {
-            "median": round(float(np.median(b)), 4),
-            "mean": round(float(np.mean(b)), 4),
-            "p10": round(float(np.percentile(b, 10)), 4),
-            "p25": round(float(np.percentile(b, 25)), 4),
-            "p75": round(float(np.percentile(b, 75)), 4),
-            "p90": round(float(np.percentile(b, 90)), 4),
-            "share_exp_bound_b_le_0_01_pct": round(100.0 * float(np.mean(b <= 0.01)), 2),
-            "share_mid_hyp_0_01_to_1_pct": round(100.0 * float(np.mean((b > 0.01) & (b < 1.0))), 2),
-            "share_b_ge_1_pct": round(100.0 * float(np.mean(b_ge_1)), 2),
-            "count_b_ge_1": int(np.sum(b_ge_1)),
-            "share_upper_bound_b_ge_1_99_pct": round(100.0 * float(np.mean(b >= 1.99)), 2),
+            "cohort": "converged_only",
+            "median": round(float(np.median(b_conv)), 4),
+            "mean": round(float(np.mean(b_conv)), 4),
+            "p10": round(float(np.percentile(b_conv, 10)), 4),
+            "p25": round(float(np.percentile(b_conv, 25)), 4),
+            "p75": round(float(np.percentile(b_conv, 75)), 4),
+            "p90": round(float(np.percentile(b_conv, 90)), 4),
+            "exact_lower_bound_b_eq_0_count": int(np.sum(exact_b_zero)),
+            "exact_lower_bound_b_eq_0_pct": round(100.0 * float(np.mean(exact_b_zero)), 2),
+            "share_exp_bound_b_le_0_01_pct": round(100.0 * float(np.mean(near_b_zero)), 2),
+            "share_mid_hyp_0_01_to_1_pct": round(100.0 * float(np.mean((b_conv > 0.01) & (b_conv < 1.0))), 2),
+            "share_b_ge_1_pct": round(100.0 * float(np.mean(b_conv >= 1.0)), 2),
+            "count_b_ge_1_converged": int(np.sum(b_conv >= 1.0)),
+            "exact_upper_bound_b_eq_2_count": int(np.sum(exact_b_two)),
+            "exact_upper_bound_b_eq_2_pct": round(100.0 * float(np.mean(exact_b_two)), 2),
+            "share_upper_bound_b_ge_1_99_pct": round(100.0 * float(np.mean(near_b_two)), 2),
+            "share_interior_valid_3x3_se_pct": round(100.0 * float(np.mean(interior_b)), 2),
         },
         "decline_rate_Di_yr": {
-            "median": round(float(np.median(Di)), 4),
-            "p25": round(float(np.percentile(Di, 25)), 4),
-            "p75": round(float(np.percentile(Di, 75)), 4),
+            "cohort": "converged_only",
+            "median": round(float(np.median(Di[conv])), 4),
+            "p25": round(float(np.percentile(Di[conv], 25)), 4),
+            "p75": round(float(np.percentile(Di[conv], 75)), 4),
         },
         "initial_rate_qi_mcfd": {
-            "median": round(float(np.median(qi)), 2),
-            "p25": round(float(np.percentile(qi, 25)), 2),
-            "p75": round(float(np.percentile(qi, 75)), 2),
+            "cohort": "converged_only",
+            "median": round(float(np.median(qi[conv])), 2),
+            "p25": round(float(np.percentile(qi[conv], 25)), 2),
+            "p75": round(float(np.percentile(qi[conv], 75)), 2),
         },
         "goodness_of_fit": {
-            "median_r2": round(float(np.median(r2)), 4),
-            "p75_r2": round(float(np.percentile(r2, 75)), 4),
-            "median_rmse_mcfd": round(float(np.median(rmse)), 2),
+            "cohort": "converged_only",
+            "median_r2": round(float(np.median(r2[conv])), 4),
+            "p75_r2": round(float(np.percentile(r2[conv], 75)), 4),
+            "median_rmse_mcfd": round(float(np.median(rmse[conv])), 2),
         },
         "eur_30yr_modified_hyperbolic": {
             "d_min_yr": hdr["d_min"],
             "horizon_yr": hdr["horizon_yr"],
-            "median_eur30_bcf": round(float(np.median(eur30_bcf)), 4),
-            "p10_eur30_bcf": round(float(np.percentile(eur30_bcf, 10)), 4),
-            "p90_eur30_bcf": round(float(np.percentile(eur30_bcf, 90)), 4),
-            "total_portfolio_eur30_tcf": round(float(np.sum(eur30_bcf)) / 1e3, 4),
-            "total_portfolio_eur_inf_tcf": round(float(np.sum(eurinf_bcf)) / 1e3, 4),
-            "total_exp_b0_eur30_tcf": round(float(np.sum(exp_eur30_bcf)) / 1e3, 4),
-            "total_harm_b1_eur30_tcf": round(float(np.sum(harm_eur30_bcf)) / 1e3, 4),
-            "total_unguarded_hyp_eur30_tcf": round(float(np.sum(unguarded_eur30_bcf)) / 1e3, 4),
-            "d_min_guard_30yr_reduction_pct": round(guard_pct_reduction_total, 2),
-            "wells_switching_within_30yr": int(np.sum(sw_active)),
-            "median_switch_yr_among_switched": round(float(np.median(t_sw[sw_active])), 2) if np.any(sw_active) else 0.0,
+            "median_eur30_bcf_converged_full_uptime": round(float(np.median(eur30_bcf[conv])), 4),
+            "p10_eur30_bcf_converged_full_uptime": round(float(np.percentile(eur30_bcf[conv], 10)), 4),
+            "p90_eur30_bcf_converged_full_uptime": round(float(np.percentile(eur30_bcf[conv], 90)), 4),
+            "total_portfolio_eur30_tcf_converged": round(tot_conv_full, 4),
+            "total_portfolio_eur30_tcf_unconverged": round(tot_unconv_full, 4),
+            "total_portfolio_eur30_tcf_all": round(tot_conv_full + tot_unconv_full, 4),
+            "total_portfolio_eur30_tcf_uptime_adjusted_observed": round(tot_conv_up_obs, 4),
+            "total_portfolio_eur30_tcf_uptime_adjusted_full_span": round(tot_conv_up_span, 4),
+            "total_portfolio_eur30_tcf_all_uptime_obs": round(tot_all_up_obs, 4),
+            "total_portfolio_eur30_tcf_all_uptime_span": round(tot_all_up_span, 4),
+            "uptime_obs_eur30_reduction_pct": round(100.0 * (1.0 - tot_conv_up_obs / tot_conv_full), 2),
+            "uptime_full_span_eur30_reduction_pct": round(100.0 * (1.0 - tot_conv_up_span / tot_conv_full), 2),
+            "total_portfolio_eur_inf_tcf_converged": round(float(np.sum(eurinf_bcf[conv])) / 1e3, 4),
+            "total_portfolio_eur_inf_tcf_unconverged": round(float(np.sum(eurinf_bcf[unconv])) / 1e3, 4),
+            "total_exp_b0_eur30_tcf_converged": round(float(np.sum(exp_eur30_bcf[conv])) / 1e3, 4),
+            "total_harm_b1_eur30_tcf_converged": round(float(np.sum(harm_eur30_bcf[conv])) / 1e3, 4),
+            "total_unguarded_hyp_eur30_tcf_converged": round(float(np.sum(unguarded_eur30_bcf[conv])) / 1e3, 4),
+            "d_min_guard_30yr_reduction_pct": round(guard_pct_reduction_conv, 2),
+            "wells_switching_within_30yr_converged": int(np.sum(sw_active_conv)),
+            "median_switch_yr_among_switched": round(float(np.median(t_sw[sw_active_conv])), 2) if np.any(sw_active_conv) else 0.0,
         },
         "by_subgroup": {
             "primary_gas_G": group_stats(is_G),
             "associated_gas_O": group_stats(is_O),
-            "deepwater": group_stats(is_dw),
-            "shelf": group_stats(is_sh),
+            "deepwater_area_proxy": group_stats(is_dw),
+            "shelf_area_proxy": group_stats(is_sh),
         },
         "henry_hub_price_response": {
+            "method": "Descriptive time-series diagnostics: lag-1 ACFs + first-differenced OLS with Newey-West (1987) Bartlett HAC SEs (lag=4); lease-level FIRST_PROD_DATE omitted",
             "months_aligned": len(months),
             "period": f"{months[0]['ym']}..{months[-1]['ym']}",
             "latest_fred_mhhngsp_ym": price_data["latest_fred_mhhngsp_ym"],
@@ -230,12 +328,16 @@ def analyze_empirical_fits(fits_arr: np.ndarray, meta: dict, price_data: dict, h
             "henry_hub_mean_2016_2025": round(float(np.mean(hh)), 2),
             "henry_hub_min_2016_2025": round(float(np.min(hh)), 2),
             "henry_hub_max_2016_2025": round(float(np.max(hh)), 2),
-            "pearson_r_hh_vs_ocs_gas_bcf": round(float(r_hh_gas), 4),
-            "p_val_hh_vs_ocs_gas_bcf": round(float(p_hh_gas), 4),
-            "spearman_rho_hh_vs_shutin_primary_gas": round(float(rho_hh_shutin), 4),
-            "p_val_hh_vs_shutin": round(float(p_hh_shutin), 4),
-            "spearman_rho_hh_lag3_vs_new_completions": round(float(r_hh_new_lag3), 4),
-            "p_val_hh_lag3_vs_new_completions": round(float(p_hh_new_lag3), 4),
+            "lag1_autocorr_hh": round(acf1_hh, 4),
+            "lag1_autocorr_ocs_gas_bcf": round(acf1_gas, 4),
+            "lag1_autocorr_shutin_primary_gas": round(acf1_shutin, 4),
+            "descriptive_level_pearson_r_hh_vs_ocs_gas": round(r_lvl_gas, 4),
+            "descriptive_level_spearman_rho_hh_vs_shutin": round(rho_lvl_shutin, 4),
+            "first_diff_pearson_r_dhh_vs_dgas": round(r_diff_gas, 4),
+            "first_diff_spearman_rho_dhh_vs_dshutin": round(rho_diff_shutin, 4),
+            "hac_ols_dgas_on_dhh": nw_dgas_dhh,
+            "hac_ols_dloggas_on_dloghh": nw_dloggas_dloghh,
+            "hac_ols_dshutin_on_dhh": nw_dshutin_dhh,
         },
         "showcase_well": {
             "well_id": showcase_idx,
@@ -254,22 +356,22 @@ def analyze_empirical_fits(fits_arr: np.ndarray, meta: dict, price_data: dict, h
             "t_switch_yr": round(float(t_sw[showcase_idx]), 2),
             "exp_qi": round(float(fits_arr[showcase_idx, 12]), 3),
             "exp_Di": round(float(fits_arr[showcase_idx, 13]), 4),
-            "exp_eur30_bcf": round(float(exp_eur30_bcf[showcase_idx]), 4),
+            "exp_eur30_bcf": round(float(fits_arr[showcase_idx, 15] / 1e6), 4),
             "harm_qi": round(float(fits_arr[showcase_idx, 16]), 3),
             "harm_Di": round(float(fits_arr[showcase_idx, 17]), 4),
-            "harm_eur30_bcf": round(float(harm_eur30_bcf[showcase_idx]), 4),
+            "harm_eur30_bcf": round(float(fits_arr[showcase_idx, 19] / 1e6), 4),
         },
     }
 
 
 def main() -> int:
-    # 1. Run hardened verification & ULP receipts directly on shipped binary
+    # 1. Run hardened verification & ULP receipts directly on shipped binaries
     gate1 = test_binary_hardened_gates()
     gate2 = test_shipped_binary_ulp()
     gate3 = test_class_a_exact_jacobian_and_eur()
     gate4 = test_class_b_nlls_vs_scipy_and_c()
 
-    # 2. Interleaved multi-rep benchmark across ARM64, NEON-C, Scalar-C
+    # 2. Interleaved multi-rep benchmark across ARM64, fair -O3 -mcpu=native NEON-C & Scalar-C
     n_reps = 9
     bins = [("arm64_raw", BIN_ARM64), ("neon_c", BIN_SIMD), ("scalar_c", BIN_SCALAR)]
     runs: dict[str, list[dict]] = {k: [] for k, _ in bins}
@@ -290,17 +392,19 @@ def main() -> int:
     # Write canonical ARM64 fit output for chart generation
     run_binary_once(BIN_ARM64, DATA_IN, OUT_FITS_BIN)
 
-    # 3. Full 2,623-well independent SciPy TRF benchmark (measured, zero extrapolation!)
-    print("Running full 2,623-well SciPy TRF baseline benchmark...")
+    # 3. Full cohort independent SciPy TRF benchmark (1 full measured rep, zero extrapolation!)
+    hdr, _ = read_arps_input(DATA_IN)
+    print(f"Running full {hdr['n_wells']:,}-well SciPy TRF baseline benchmark (1 rep)...")
     _, scipy_ms = run_scipy_batch(DATA_IN, limit=None)
-    print(f"SciPy TRF full 2,623 wells: {scipy_ms:.2f} ms")
+    print(f"SciPy TRF full {hdr['n_wells']:,} wells: {scipy_ms:.2f} ms")
 
-    def summarize(recs: list[dict], bp: Path) -> dict:
+    def summarize(recs: list[dict], bp: Path, build_flags: str) -> dict:
         cms = [r["compute_ms"] for r in recs]
         wms = [r["wall_ms"] for r in recs]
         med_c = statistics.median(cms)
         return {
             "binary": str(bp.relative_to(ROOT)),
+            "build_flags": build_flags,
             "binary_sha256": sha256_file(bp),
             "binary_bytes": bp.stat().st_size,
             "cntfrq_hz": recs[0]["cntfrq"],
@@ -317,19 +421,18 @@ def main() -> int:
             "compute_ms_all": [round(x, 3) for x in cms],
         }
 
-    s_arm = summarize(runs["arm64_raw"], BIN_ARM64)
-    s_simd = summarize(runs["neon_c"], BIN_SIMD)
-    s_scal = summarize(runs["scalar_c"], BIN_SCALAR)
+    s_arm = summarize(runs["arm64_raw"], BIN_ARM64, "Python raw AArch64+NEON Mach-O emitter (0 imported symbols)")
+    s_simd = summarize(runs["neon_c"], BIN_SIMD, "clang -O3 -mcpu=native -Wall -Wextra")
+    s_scal = summarize(runs["scalar_c"], BIN_SCALAR, "clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra")
 
-    hdr, _ = read_arps_input(DATA_IN)
     meta = json.loads(META_PATH.read_text(encoding="utf-8"))
     price_data = json.loads(PRICE_PATH.read_text(encoding="utf-8"))
     fits_arr = np.frombuffer(OUT_FITS_BIN.read_bytes(), dtype="<f8", offset=64).reshape(-1, 24)
     empirical = analyze_empirical_fits(fits_arr, meta, price_data, hdr)
 
     receipt = {
-        "schema_version": 1,
-        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "schema_version": 2,
+        "generated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "environment": {
             "cpu": cpu_brand(),
             "arch": platform.machine(),

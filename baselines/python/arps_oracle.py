@@ -12,10 +12,67 @@ from __future__ import annotations
 import math
 import struct
 import time
+from decimal import Decimal, getcontext
 from pathlib import Path
 
 import numpy as np
 from scipy.optimize import least_squares
+
+
+def compute_eur_decimal_65(
+    qi: float, Di: float, b: float, d_min: float, horizon_yr: float, scale_days: float
+) -> tuple[float, float, float]:
+    """Independent 65-digit Decimal Modified-Hyperbolic EUR oracle (no float64 shortcuts)."""
+    getcontext().prec = 65
+    dq = Decimal(str(qi))
+    dD = Decimal(str(Di))
+    db = Decimal(str(b))
+    ddm = Decimal(str(d_min))
+    dH = Decimal(str(horizon_yr))
+    dS = Decimal(str(scale_days))
+
+    if db == 0:
+        D_term = max(dD, ddm)
+        eh = dS * (dq / D_term) * (Decimal(1) - (-D_term * dH).exp())
+        ei = dS * (dq / D_term)
+        return float(eh), float(ei), 0.0
+    if ddm <= 0:
+        t_s = Decimal("1e30")
+        q_s = Decimal(0)
+        D_term = dD
+    elif dD <= ddm:
+        t_s = Decimal(0)
+        q_s = dq
+        D_term = ddm
+    else:
+        t_s = (dD - ddm) / (db * dD * ddm)
+        q_s = dq * (-(dD / ddm).ln() / db).exp()
+        D_term = ddm
+
+    def hyp_int(t_h: Decimal) -> Decimal:
+        if t_h <= 0:
+            return Decimal(0)
+        u = dD * t_h
+        z = db * u
+        one_p_z = Decimal(1) + z
+        ln1z = one_p_z.ln()
+        if db == Decimal(1):
+            return (dq / dD) * ln1z
+        w = (Decimal(1) - db) * ln1z / db
+        return (dq / (dD * (Decimal(1) - db))) * (Decimal(1) - (-w).exp())
+
+    t_h = min(dH, t_s)
+    I_h = hyp_int(t_h)
+    t_e = max(Decimal(0), dH - t_s)
+    I_e = (q_s / D_term) * (Decimal(1) - (-D_term * t_e).exp()) if t_e > 0 else Decimal(0)
+    eh = dS * (I_h + I_e)
+    if ddm > 0:
+        ei = dS * (hyp_int(t_s) + q_s / D_term)
+    elif db < 1:
+        ei = dS * dq / (dD * (Decimal(1) - db))
+    else:
+        ei = Decimal("1e30")
+    return float(eh), float(ei), float(t_s)
 
 
 def arps_eval_np(t: np.ndarray, qi: float, Di: float, b: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -56,7 +113,7 @@ def compute_eur_py(
     qi: float, Di: float, b: float, d_min: float, horizon_yr: float, scale_days: float
 ) -> tuple[float, float, float]:
     """Exact Modified-Hyperbolic 30-year & infinite-horizon EUR with D_min guard."""
-    if b <= 1e-9:
+    if b <= 1e-15:
         t_s, q_s, D_term = 0.0, qi, max(Di, d_min)
     elif d_min <= 0.0:
         t_s, q_s, D_term = 1e30, 0.0, Di
@@ -64,7 +121,8 @@ def compute_eur_py(
         t_s, q_s, D_term = 0.0, qi, d_min
     else:
         t_s = (Di - d_min) / (b * Di * d_min)
-        q_s = qi * math.exp(-math.log(Di / d_min) / b)
+        arg = -math.log(Di / d_min) / b
+        q_s = 0.0 if arg < -747.0 else qi * math.exp(arg)
         D_term = d_min
 
     def hyp_int(t_h: float) -> float:
@@ -85,15 +143,15 @@ def compute_eur_py(
             for k in range(6, -1, -1):
                 phi = phi * w + (((-1.0) ** k) / math.factorial(k + 1))
         else:
-            phi = -math.expm1(-w) / w
+            phi = (1.0 / w) if -w < -747.0 else (-math.expm1(-w) / w)
         return (qi * Lb / Di) * phi
 
     t_h = min(horizon_yr, t_s)
     I_h = hyp_int(t_h)
     t_e = max(0.0, horizon_yr - t_s)
-    I_e = (q_s / D_term) * (-math.expm1(-D_term * t_e)) if t_e > 0.0 else 0.0
+    I_e = (q_s / D_term) * (1.0 if -D_term * t_e < -747.0 else -math.expm1(-D_term * t_e)) if t_e > 0.0 else 0.0
     eur_h = scale_days * (I_h + I_e)
-    if d_min > 0.0 or b <= 1e-9:
+    if d_min > 0.0 or b <= 1e-15:
         eur_inf = scale_days * (hyp_int(t_s) + q_s / D_term)
     elif b < 1.0:
         eur_inf = scale_days * qi / (Di * (1.0 - b))

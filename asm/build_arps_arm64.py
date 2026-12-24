@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Raw Python-emitted Apple Silicon AArch64+NEON Mach-O static executable generator
+"""Raw Python-emitted Apple Silicon AArch64+NEON Mach-O executable generator
 for Batched Arps (1945) Decline Curve Analysis (`dist/arps_arm64`).
 
-Zero C compiler, zero libc, zero libm, zero external dylib imports.
+Zero C compiler, zero libc/libm function calls, zero imported symbols (`nm -u` empty;
+uses minimal LC_LOAD_DYLINKER + LC_LOAD_DYLIB libSystem headers required by XNU/dyld
+and issues direct Darwin `svc #0x80` syscalls).
 Strict register safety: x18 forbidden; SP vs XZR strictly separated at emit time.
 """
 from __future__ import annotations
@@ -294,6 +296,38 @@ class Asm:
         imm7 = (off // 8) & 0x7F
         self.emit(0xA9400000 | (imm7 << 15) | (r2 << 10) | (rn_e << 5) | r1)
 
+    def stp_post(self, rt1: int, rt2: int, rn: int, off: int) -> None:
+        r1 = _chk_gpr(rt1, allow_xzr=True)
+        r2 = _chk_gpr(rt2, allow_xzr=True)
+        rn_e = _chk_gpr(rn, allow_sp=True)
+        assert off % 8 == 0 and -512 <= off <= 504
+        imm7 = (off // 8) & 0x7F
+        self.emit(0xA8800000 | (imm7 << 15) | (r2 << 10) | (rn_e << 5) | r1)
+
+    def ldp_q_post(self, vt1: int, vt2: int, rn: int, off: int) -> None:
+        vt1 = _chk_v(vt1)
+        vt2 = _chk_v(vt2)
+        rn_e = _chk_gpr(rn, allow_sp=True)
+        assert off % 16 == 0 and -1024 <= off <= 1008
+        imm7 = (off // 16) & 0x7F
+        self.emit(0xACC00000 | (imm7 << 15) | (vt2 << 10) | (rn_e << 5) | vt1)
+
+    def ldp_q_off(self, vt1: int, vt2: int, rn: int, off: int) -> None:
+        vt1 = _chk_v(vt1)
+        vt2 = _chk_v(vt2)
+        rn_e = _chk_gpr(rn, allow_sp=True)
+        assert off % 16 == 0 and -1024 <= off <= 1008
+        imm7 = (off // 16) & 0x7F
+        self.emit(0xAD400000 | (imm7 << 15) | (vt2 << 10) | (rn_e << 5) | vt1)
+
+    def stp_q_off(self, vt1: int, vt2: int, rn: int, off: int) -> None:
+        vt1 = _chk_v(vt1)
+        vt2 = _chk_v(vt2)
+        rn_e = _chk_gpr(rn, allow_sp=True)
+        assert off % 16 == 0 and -1024 <= off <= 1008
+        imm7 = (off // 16) & 0x7F
+        self.emit(0xAD000000 | (imm7 << 15) | (vt2 << 10) | (rn_e << 5) | vt1)
+
     def ldr_d(self, vt: int, rn: int, off: int = 0) -> None:
         vt = _chk_v(vt)
         rn_e = _chk_gpr(rn, allow_sp=True)
@@ -438,6 +472,12 @@ class Asm:
     def fminnm_2d(self, vd: int, vn: int, vm: int) -> None:
         self.emit(0x4EE0C400 | (_chk_v(vm) << 16) | (_chk_v(vn) << 5) | _chk_v(vd))
 
+    def fmax_2d(self, vd: int, vn: int, vm: int) -> None:
+        self.emit(0x4E60F400 | (_chk_v(vm) << 16) | (_chk_v(vn) << 5) | _chk_v(vd))
+
+    def fmin_2d(self, vd: int, vn: int, vm: int) -> None:
+        self.emit(0x4EE0F400 | (_chk_v(vm) << 16) | (_chk_v(vn) << 5) | _chk_v(vd))
+
     def fcmgt_2d(self, vd: int, vn: int, vm: int) -> None:
         self.emit(0x6EE0E400 | (_chk_v(vm) << 16) | (_chk_v(vn) << 5) | _chk_v(vd))
 
@@ -524,14 +564,17 @@ def build_constants(a: Asm) -> None:
     a.add_const_f64x2("ONE", 1.0)
     a.add_const_f64x2("HALF", 0.5)
     a.add_const_f64x2("LANE_MASK_10", 1.0, 0.0)
-    a.add_const_f64x2("EXP_MIN", -708.0)
-    a.add_const_f64x2("EXP_MAX", 709.0)
+    a.add_const_f64x2("EXP_MIN", -747.0)
+    a.add_const_f64x2("EXP_MAX", 710.0)
     a.add_const_f64x2("INV_LN2", 1.0 / math.log(2.0))
     a.add_const_f64x2("LN2_HI", ln2_hi)
     a.add_const_f64x2("LN2_LO", ln2_lo)
     for k in range(14):
         a.add_const_f64x2(f"EXP_C{k}", 1.0 / math.factorial(k))
     a.add_const_u64x2("I64_1023", 1023)
+    a.add_const_u64x2("I64_54", 54)
+    a.add_const_f64x2("SUBNORM_THRESH", 2.2250738585072014e-308)
+    a.add_const_f64x2("TWO_54", 18014398509481984.0)
     a.add_const_u64x2("MANT_MASK", 0x000FFFFFFFFFFFFF)
     a.add_const_u64x2("ONE_BITS", 0x3FF0000000000000)
     a.add_const_f64x2("SQRT2", math.sqrt(2.0))
@@ -553,10 +596,12 @@ def build_constants(a: Asm) -> None:
     # Solver / physical bounds & tolerances
     a.add_const_f64x2("EPS_1E_12", 1e-12)
     a.add_const_f64x2("EPS_1E_9", 1e-9)
+    a.add_const_f64x2("EPS_1E_8", 1e-8)
     a.add_const_f64x2("EPS_1E_6", 1e-6)
     a.add_const_f64x2("EPS_1E_5", 1e-5)
     a.add_const_f64x2("EPS_1E_15", 1e-15)
     a.add_const_f64x2("EPS_1E_18", 1e-18)
+    a.add_const_f64x2("EPS_1E_28", 1e-28)
     a.add_const_f64x2("EPS_1E_30", 1e-30)
     a.add_const_f64x2("EPS_1E_10", 1e-10)
     a.add_const_f64x2("LAM_INIT", 1e-3)
@@ -576,12 +621,16 @@ def build_constants(a: Asm) -> None:
 
 
 def emit_exp_2d(a: Asm) -> None:
-    """Branch-free NEON .2d exp(v0) -> v0. Clobbers v1..v6 only."""
+    """Branch-free NEON .2d exp(v0) -> v0 with split-k subnormal & overflow support.
+    Uses NaN-propagating fmax/fmin [-747, 710]: exact down to exp(-745)=5e-324 and up to
+    exp(709.5)=1.35499e308, naturally overflowing to +Inf for x >= 709.7828.
+    Clobbers v1..v6 only.
+    """
     a.label("exp_2d")
     a.ldr_c(1, "EXP_MIN")
-    a.fmaxnm_2d(0, 0, 1)
+    a.fmax_2d(0, 0, 1)
     a.ldr_c(1, "EXP_MAX")
-    a.fminnm_2d(0, 0, 1)
+    a.fmin_2d(0, 0, 1)
     a.ldr_c(1, "INV_LN2")
     a.fmul_2d(1, 0, 1)
     a.frintn_2d(1, 1)       # k (FP64)
@@ -600,7 +649,7 @@ def emit_exp_2d(a: Asm) -> None:
         cur, nxt = nxt, cur
     assert cur == 3
 
-    # Split 2^k = 2^k1 * 2^k2 so subnormals near -708 stay exact & branch-free
+    # Split 2^k = 2^k1 * 2^k2 so subnormals near -745 and large values near 709.5 stay exact
     a.sshr_2d(4, 2, 1)      # k1 = k >> 1
     a.sub_2d(5, 2, 4)       # k2 = k - k1
     a.ldr_c(6, "I64_1023")
@@ -614,11 +663,24 @@ def emit_exp_2d(a: Asm) -> None:
 
 
 def emit_ln_2d(a: Asm) -> None:
-    """Branch-free NEON .2d ln(v0) -> v0 for v0 > 0. Clobbers v1..v6 only."""
+    """Branch-free subnormal-safe NEON .2d ln(v0) -> v0 for v0 > 0 (down to 5e-324).
+    Uses branchless 2^54 subnormal scaling. Clobbers v1..v6 only.
+    """
     a.label("ln_2d")
+    a.ldr_c(1, "SUBNORM_THRESH")
+    a.fcmgt_2d(3, 1, 0)     # is_sub = (2^-1022 > x) ? -1 : 0
+    a.ldr_c(2, "TWO_54")
+    a.fmul_2d(4, 0, 2)      # x * 2^54
+    a.mov_16b(5, 3)         # save is_sub mask
+    a.bsl_16b(3, 4, 0)      # v3 = is_sub ? x*2^54 : x
+    a.mov_16b(0, 3)         # v0 = normalized x
+    a.ldr_c(2, "I64_54")
+    a.and_16b(5, 5, 2)      # v5 = is_sub ? 54 : 0
+
     a.ushr_2d(1, 0, 52)
     a.ldr_c(2, "I64_1023")
     a.sub_2d(1, 1, 2)       # e = e_biased - 1023
+    a.sub_2d(1, 1, 5)       # e -= (is_sub ? 54 : 0)
     a.ldr_c(2, "MANT_MASK")
     a.and_16b(0, 0, 2)
     a.ldr_c(2, "ONE_BITS")
@@ -746,7 +808,9 @@ def emit_eval_arps_vec2(a: Asm) -> None:
 
 
 def emit_eval_normals(a: Asm) -> None:
-    """Evaluate SSE, gradient g[3], and symmetric normal matrix H[6] for 1 well.
+    """High-throughput 2x-unrolled (4 obs/iter) inlined NEON .2d SSE, gradient & H evaluator.
+    Zero function calls and zero lane-mask overhead inside the 4-obs hot loop;
+    post-index LDP Q loads and paired constant reuse across two independent .2d streams.
     Args:
       x0 = t_ptr (double*), x1 = q_ptr (double*), x2 = n_obs (uint64), x3 = out_buf (double[10])
       d0 = q_i, d1 = D_i, d2 = b
@@ -755,10 +819,11 @@ def emit_eval_normals(a: Asm) -> None:
     """
     a.label("eval_normals")
     a.stp_pre(29, 30, SP, -16)
-    a.sub_imm(SP, SP, 144)      # save d8..d15 (8*16=128B) + x19, x20 (16B)
-    for idx, vr in enumerate(range(8, 16)):
-        a.str_q(vr, SP, idx * 16)
-    a.stp_off(19, 20, SP, 128)
+    a.sub_imm(SP, SP, 128)      # save q8..q15 (8*16=128 B) using 4 STP Q pairs
+    a.stp_q_off(8, 9, SP, 0)
+    a.stp_q_off(10, 11, SP, 32)
+    a.stp_q_off(12, 13, SP, 64)
+    a.stp_q_off(14, 15, SP, 96)
 
     # Broadcast parameters to v16, v17, v18
     a.dup_2d_lane0(16, 0)       # v_qi
@@ -769,53 +834,267 @@ def emit_eval_normals(a: Asm) -> None:
     for vr in (8, 9, 10, 11, 12, 13, 14, 15, 24, 25):
         a.eor_16b(vr, vr, vr)
 
-    # x19 = k = 0, x20 = n_obs - 1 (last index if odd)
-    a.mov_imm64(19, 0)
-    a.ldr_c(28, "ONE")          # full mask [1.0, 1.0]
+    # ---- Hot 4-obs (2x .2d interleaved) loop ----
+    a.cmp_imm(2, 4)
+    a.b_cond("lt", "en_tail_loop")
 
-    a.label("en_loop")
-    a.add_imm(4, 19, 1)         # k + 1
-    a.cmp_reg(4, 2)             # compare (k+1) vs n_obs
-    a.b_cond("gt", "en_done")   # k >= n_obs -> done
-    a.b_cond("eq", "en_odd")    # k + 1 == n_obs -> final single obs
+    a.label("en_loop4")
+    a.ldp_q_post(26, 27, 0, 32) # v26 = tA, v27 = tB; x0 += 32
+    a.fmul_2d(19, 17, 26)       # uA = Di * tA
+    a.fmul_2d(20, 17, 27)       # uB = Di * tB
+    a.fmul_2d(21, 18, 19)       # zA = b * uA
+    a.fmul_2d(22, 18, 20)       # zB = b * uB
+    a.ldr_c(0, "ONE")
+    a.fadd_2d(23, 0, 21)        # 1 + zA
+    a.fadd_2d(28, 0, 22)        # 1 + zB
 
-    # Load 2 observations: byte offset = k << 3
-    a.lsl_imm(5, 19, 3)
-    a.ldr_q_reg(27, 0, 5)       # v27 = [t[k], t[k+1]]
-    a.ldr_q_reg(26, 1, 5)       # v26 = [q[k], q[k+1]]
-    a.b("en_eval")
+    # Interleaved Taylor E for A & B (9 steps -> ends curA=2, curB=3)
+    a.ldr_c(0, "E_C10")
+    a.mov_16b(1, 0)
+    cur_a, cur_b, nxt_a, nxt_b = 0, 1, 2, 3
+    for k in range(9, 0, -1):
+        a.ldr_c(nxt_a, f"E_C{k}")
+        a.mov_16b(nxt_b, nxt_a)
+        a.fmla_2d(nxt_a, cur_a, 21)
+        a.fmla_2d(nxt_b, cur_b, 22)
+        cur_a, nxt_a = nxt_a, cur_a
+        cur_b, nxt_b = nxt_b, cur_b
+    assert cur_a == 2 and cur_b == 3
+    a.fmul_2d(29, 19, 2)
+    a.fmul_2d(30, 20, 3)
+    a.fneg_2d(29, 29)           # v29 = E_tay_A
+    a.fneg_2d(30, 30)           # v30 = E_tay_B
 
-    a.label("en_odd")
-    a.lsl_imm(5, 19, 3)
-    a.ldr_d_reg(27, 0, 5)
-    a.dup_2d_lane0(27, 27)
-    a.ldr_d_reg(26, 1, 5)
-    a.dup_2d_lane0(26, 26)
-    a.ldr_c(28, "LANE_MASK_10") # mask [1.0, 0.0]
+    # Interleaved Taylor dE/db for A & B (9 steps -> ends curA=2, curB=3)
+    a.ldr_c(0, "DE_C9")
+    a.mov_16b(1, 0)
+    cur_a, cur_b, nxt_a, nxt_b = 0, 1, 2, 3
+    for k in range(8, -1, -1):
+        a.ldr_c(nxt_a, f"DE_C{k}")
+        a.mov_16b(nxt_b, nxt_a)
+        a.fmla_2d(nxt_a, cur_a, 21)
+        a.fmla_2d(nxt_b, cur_b, 22)
+        cur_a, nxt_a = nxt_a, cur_a
+        cur_b, nxt_b = nxt_b, cur_b
+    assert cur_a == 2 and cur_b == 3
+    a.fmul_2d(0, 19, 19)        # uA^2
+    a.fmul_2d(1, 20, 20)        # uB^2
+    a.fdiv_2d(0, 0, 23)         # uA^2 / (1+zA)
+    a.fdiv_2d(1, 1, 28)         # uB^2 / (1+zB)
+    a.fmul_2d(19, 0, 2)         # v19 = dE_tay_A (uA now dead)
+    a.fmul_2d(20, 1, 3)         # v20 = dE_tay_B (uB now dead)
 
-    a.label("en_eval")
-    a.bl("eval_arps_vec2")      # v20=q_hat, v21=J0, v22=J1, v23=J2
-    a.fsub_2d(20, 20, 26)       # r = q_hat - q_obs
-    # Apply lane mask (1.0, 1.0) or (1.0, 0.0)
-    a.fmul_2d(20, 20, 28)       # r
-    a.fmul_2d(21, 21, 28)       # J0
-    a.fmul_2d(22, 22, 28)       # J1
-    a.fmul_2d(23, 23, 28)       # J2
+    # Inlined 2-way ln_2d(1+zA=v23, 1+zB=v28) -> (v0, v1); 1+z >= 1.0 always normal
+    a.ushr_2d(26, 23, 52)
+    a.ushr_2d(27, 28, 52)
+    a.ldr_c(4, "I64_1023")
+    a.sub_2d(26, 26, 4)         # eA
+    a.sub_2d(27, 27, 4)         # eB
+    a.ldr_c(4, "MANT_MASK")
+    a.and_16b(0, 23, 4)
+    a.and_16b(1, 28, 4)
+    a.ldr_c(4, "ONE_BITS")
+    a.orr_16b(0, 0, 4)          # mA
+    a.orr_16b(1, 1, 4)          # mB
+    a.ldr_c(4, "SQRT2")
+    a.fcmgt_2d(2, 0, 4)
+    a.fcmgt_2d(3, 1, 4)
+    a.sub_2d(26, 26, 2)
+    a.sub_2d(27, 27, 3)
+    a.ldr_c(4, "HALF")
+    a.fmul_2d(5, 0, 4)
+    a.fmul_2d(6, 1, 4)
+    a.bsl_16b(2, 5, 0)          # mA'
+    a.bsl_16b(3, 6, 1)          # mB'
+    a.ldr_c(4, "ONE")
+    a.fsub_2d(0, 2, 4)
+    a.fsub_2d(1, 3, 4)
+    a.fadd_2d(5, 2, 4)
+    a.fadd_2d(6, 3, 4)
+    a.fdiv_2d(0, 0, 5)          # sA
+    a.fdiv_2d(1, 1, 6)          # sB
+    a.fmul_2d(2, 0, 0)          # wA
+    a.fmul_2d(3, 1, 1)          # wB
 
-    # Accumulate all 10 quantities with NEON .2d FMLA
-    a.fmla_2d(8, 20, 20)        # sse += r*r
-    a.fmla_2d(9, 21, 20)        # g0  += J0*r
-    a.fmla_2d(10, 22, 20)       # g1  += J1*r
-    a.fmla_2d(11, 23, 20)       # g2  += J2*r
-    a.fmla_2d(12, 21, 21)       # h00 += J0*J0
-    a.fmla_2d(13, 21, 22)       # h01 += J0*J1
-    a.fmla_2d(14, 21, 23)       # h02 += J0*J2
-    a.fmla_2d(15, 22, 22)       # h11 += J1*J1
-    a.fmla_2d(24, 22, 23)       # h12 += J1*J2
-    a.fmla_2d(25, 23, 23)       # h22 += J2*J2
+    a.ldr_c(4, "LN_INV19")
+    a.mov_16b(5, 4)
+    cur_a, cur_b, nxt_a, nxt_b = 4, 5, 6, 7
+    for denom in (17, 15, 13, 11, 9, 7, 5, 3):
+        a.ldr_c(nxt_a, f"LN_INV{denom}")
+        a.mov_16b(nxt_b, nxt_a)
+        a.fmla_2d(nxt_a, cur_a, 2)
+        a.fmla_2d(nxt_b, cur_b, 3)
+        cur_a, nxt_a = nxt_a, cur_a
+        cur_b, nxt_b = nxt_b, cur_b
+    assert cur_a == 4 and cur_b == 5
+    a.fadd_2d(0, 0, 0)          # 2*sA
+    a.fadd_2d(1, 1, 1)          # 2*sB
+    a.fmul_2d(6, 0, 2)          # 2*sA*wA
+    a.fmul_2d(7, 1, 3)          # 2*sB*wB
+    a.fmla_2d(0, 6, 4)          # lnmA
+    a.fmla_2d(1, 7, 5)          # lnmB
+    a.scvtf_2d(26, 26)
+    a.scvtf_2d(27, 27)
+    a.ldr_c(4, "LN2_LO")
+    a.fmla_2d(0, 26, 4)
+    a.fmla_2d(1, 27, 4)
+    a.ldr_c(5, "LN2_HI")
+    a.fmla_2d(0, 26, 5)         # v0 = ln(1+zA)
+    a.fmla_2d(1, 27, 5)         # v1 = ln(1+zB)
 
-    a.add_imm(19, 19, 2)
-    a.b("en_loop")
+    # Combine Log & Taylor branches for E and dE/db
+    a.ldr_c(2, "B_SAFE")
+    a.fmaxnm_2d(2, 18, 2)       # b_safe
+    a.fdiv_2d(3, 0, 2)
+    a.fdiv_2d(4, 1, 2)
+    a.fneg_2d(3, 3)             # E_log_A
+    a.fneg_2d(4, 4)             # E_log_B
+    a.fmul_2d(5, 23, 0)
+    a.fmul_2d(6, 28, 1)
+    a.fsub_2d(5, 5, 21)         # (1+zA)*ln1zA - zA
+    a.fsub_2d(6, 6, 22)         # (1+zB)*ln1zB - zB
+    a.fmul_2d(2, 2, 2)          # b_safe^2
+    a.fmul_2d(7, 2, 23)
+    a.fmul_2d(31, 2, 28)
+    a.fdiv_2d(5, 5, 7)          # dE_log_A
+    a.fdiv_2d(6, 6, 31)         # dE_log_B
+
+    a.ldr_c(7, "Z_THRESH")
+    a.fcmgt_2d(21, 21, 7)       # maskA (zA > 0.05)
+    a.fcmgt_2d(22, 22, 7)       # maskB (zB > 0.05)
+    a.mov_16b(0, 21)
+    a.bsl_16b(0, 3, 29)         # v0 = E_A
+    a.mov_16b(1, 22)
+    a.bsl_16b(1, 4, 30)         # v1 = E_B
+    a.bsl_16b(21, 5, 19)        # v21 = dE_A
+    a.bsl_16b(22, 6, 20)        # v22 = dE_B
+
+    # Inlined 2-way exp_2d(E_A=v0, E_B=v1) -> (gA=v0, gB=v1)
+    a.ldr_c(2, "EXP_MIN")
+    a.fmax_2d(0, 0, 2)
+    a.fmax_2d(1, 1, 2)
+    a.ldr_c(2, "EXP_MAX")
+    a.fmin_2d(0, 0, 2)
+    a.fmin_2d(1, 1, 2)
+    a.ldr_c(2, "INV_LN2")
+    a.fmul_2d(3, 0, 2)
+    a.fmul_2d(4, 1, 2)
+    a.frintn_2d(3, 3)
+    a.frintn_2d(4, 4)
+    a.fcvtzs_2d(19, 3)          # kA
+    a.fcvtzs_2d(20, 4)          # kB
+    a.ldr_c(2, "LN2_HI")
+    a.fmls_2d(0, 3, 2)
+    a.fmls_2d(1, 4, 2)
+    a.ldr_c(2, "LN2_LO")
+    a.fmls_2d(0, 3, 2)          # rA
+    a.fmls_2d(1, 4, 2)          # rB
+
+    a.ldr_c(3, "EXP_C13")
+    a.mov_16b(4, 3)
+    cur_a, cur_b, nxt_a, nxt_b = 3, 4, 5, 6
+    for k in range(12, -1, -1):
+        a.ldr_c(nxt_a, f"EXP_C{k}")
+        a.mov_16b(nxt_b, nxt_a)
+        a.fmla_2d(nxt_a, cur_a, 0)
+        a.fmla_2d(nxt_b, cur_b, 1)
+        cur_a, nxt_a = nxt_a, cur_a
+        cur_b, nxt_b = nxt_b, cur_b
+    assert cur_a == 5 and cur_b == 6
+
+    a.sshr_2d(2, 19, 1)         # k1A
+    a.sshr_2d(3, 20, 1)         # k1B
+    a.sub_2d(4, 19, 2)          # k2A
+    a.sub_2d(7, 20, 3)          # k2B
+    a.ldr_c(31, "I64_1023")
+    a.add_2d(2, 2, 31)
+    a.add_2d(3, 3, 31)
+    a.add_2d(4, 4, 31)
+    a.add_2d(7, 7, 31)
+    a.shl_2d(2, 2, 52)
+    a.shl_2d(3, 3, 52)
+    a.shl_2d(4, 4, 52)
+    a.shl_2d(7, 7, 52)
+    a.fmul_2d(0, 5, 2)
+    a.fmul_2d(1, 6, 3)
+    a.fmul_2d(0, 0, 4)          # v0 = gA = J0_A
+    a.fmul_2d(1, 1, 7)          # v1 = gB = J0_B
+
+    # Residuals, J1, J2 & normal-equation accumulation for BOTH A & B (zero masking!)
+    a.fmul_2d(2, 16, 0)         # qhatA
+    a.fmul_2d(3, 16, 1)         # qhatB
+    a.ldp_q_off(26, 27, 0, -32) # reload tA, tB from L1
+    a.ldp_q_post(4, 5, 1, 32)   # load qA, qB; x1 += 32
+    a.fsub_2d(4, 2, 4)          # rA = qhatA - qA
+    a.fsub_2d(5, 3, 5)          # rB = qhatB - qB
+    a.fmul_2d(6, 2, 26)         # qhatA * tA
+    a.fmul_2d(7, 3, 27)         # qhatB * tB
+    a.fdiv_2d(6, 6, 23)
+    a.fdiv_2d(7, 7, 28)
+    a.fneg_2d(6, 6)             # J1_A
+    a.fneg_2d(7, 7)             # J1_B
+    a.fmul_2d(21, 2, 21)        # J2_A
+    a.fmul_2d(22, 3, 22)        # J2_B
+
+    a.fmla_2d(8, 4, 4);   a.fmla_2d(8, 5, 5)     # sse
+    a.fmla_2d(9, 0, 4);   a.fmla_2d(9, 1, 5)     # g0
+    a.fmla_2d(10, 6, 4);  a.fmla_2d(10, 7, 5)    # g1
+    a.fmla_2d(11, 21, 4); a.fmla_2d(11, 22, 5)   # g2
+    a.fmla_2d(12, 0, 0);  a.fmla_2d(12, 1, 1)    # h00
+    a.fmla_2d(13, 0, 6);  a.fmla_2d(13, 1, 7)    # h01
+    a.fmla_2d(14, 0, 21); a.fmla_2d(14, 1, 22)   # h02
+    a.fmla_2d(15, 6, 6);  a.fmla_2d(15, 7, 7)    # h11
+    a.fmla_2d(24, 6, 21); a.fmla_2d(24, 7, 22)   # h12
+    a.fmla_2d(25, 21, 21); a.fmla_2d(25, 22, 22) # h22
+
+    a.sub_imm(2, 2, 4)
+    a.cmp_imm(2, 4)
+    a.b_cond("ge", "en_loop4")
+
+    # ---- Tail loop for remaining 0..3 observations ----
+    a.label("en_tail_loop")
+    a.cbz(2, "en_done")
+    a.cmp_imm(2, 1)
+    a.b_cond("eq", "en_tail_odd")
+
+    # 2 remaining observations
+    a.ldr_q(27, 0, 0); a.add_imm(0, 0, 16)
+    a.ldr_q(26, 1, 0); a.add_imm(1, 1, 16)
+    a.bl("eval_arps_vec2")
+    a.fsub_2d(20, 20, 26)
+    a.fmla_2d(8, 20, 20)
+    a.fmla_2d(9, 21, 20)
+    a.fmla_2d(10, 22, 20)
+    a.fmla_2d(11, 23, 20)
+    a.fmla_2d(12, 21, 21)
+    a.fmla_2d(13, 21, 22)
+    a.fmla_2d(14, 21, 23)
+    a.fmla_2d(15, 22, 22)
+    a.fmla_2d(24, 22, 23)
+    a.fmla_2d(25, 23, 23)
+    a.sub_imm(2, 2, 2)
+    a.b("en_tail_loop")
+
+    a.label("en_tail_odd")
+    a.ldr_d(27, 0, 0); a.dup_2d_lane0(27, 27)
+    a.ldr_d(26, 1, 0); a.dup_2d_lane0(26, 26)
+    a.bl("eval_arps_vec2")
+    a.ldr_c(28, "LANE_MASK_10")
+    a.fsub_2d(20, 20, 26)
+    a.fmul_2d(20, 20, 28)
+    a.fmul_2d(21, 21, 28)
+    a.fmul_2d(22, 22, 28)
+    a.fmul_2d(23, 23, 28)
+    a.fmla_2d(8, 20, 20)
+    a.fmla_2d(9, 21, 20)
+    a.fmla_2d(10, 22, 20)
+    a.fmla_2d(11, 23, 20)
+    a.fmla_2d(12, 21, 21)
+    a.fmla_2d(13, 21, 22)
+    a.fmla_2d(14, 21, 23)
+    a.fmla_2d(15, 22, 22)
+    a.fmla_2d(24, 22, 23)
+    a.fmla_2d(25, 23, 23)
 
     a.label("en_done")
     # Horizontal pairwise reduction & store to [x3 + 0..72]
@@ -823,59 +1102,284 @@ def emit_eval_normals(a: Asm) -> None:
         a.faddp_d(0, vr)
         a.str_d(0, 3, out_i * 8)
 
-    a.ldp_off(19, 20, SP, 128)
-    for idx, vr in enumerate(range(8, 16)):
-        a.ldr_q(vr, SP, idx * 16)
-    a.add_imm(SP, SP, 144)
+    a.ldp_q_off(8, 9, SP, 0)
+    a.ldp_q_off(10, 11, SP, 32)
+    a.ldp_q_off(12, 13, SP, 64)
+    a.ldp_q_off(14, 15, SP, 96)
+    a.add_imm(SP, SP, 128)
     a.ldp_post(29, 30, SP, 16)
     a.ret()
 
 
 def emit_eval_sse_only(a: Asm) -> None:
-    """Fast NEON .2d SSE-only evaluator for LM trial step acceptance.
+    """High-throughput 3x-unrolled (6 obs/iter, 6 FP64 accumulator lanes) inlined NEON .2d SSE evaluator.
+    Zero function calls and zero lane-mask overhead inside the hot 6-obs loop.
     Args: x0=t_ptr, x1=q_ptr, x2=n_obs, d0=q_i, d1=D_i, d2=b.
     Returns: d0 = sse.
     """
     a.label("eval_sse_only")
     a.stp_pre(29, 30, SP, -16)
-    a.sub_imm(SP, SP, 32)
-    a.str_q(8, SP, 0)
-    a.stp_off(19, 20, SP, 16)
+    a.sub_imm(SP, SP, 96)
+    a.stp_q_off(8, 9, SP, 0)
+    a.stp_q_off(10, 11, SP, 32)
+    a.stp_q_off(12, 13, SP, 64)
 
     a.dup_2d_lane0(16, 0)       # v_qi
     a.dup_2d_lane0(17, 1)       # v_Di
     a.dup_2d_lane0(18, 2)       # v_b
-    a.eor_16b(8, 8, 8)          # sse accum
-    a.mov_imm64(19, 0)
+    a.eor_16b(8, 8, 8)          # sseA (2 lanes)
+    a.eor_16b(9, 9, 9)          # sseB (2 lanes)
+    a.eor_16b(10, 10, 10)       # sseC (2 lanes)
+
+    # ---- Hot 6-obs (3x .2d interleaved) loop ----
+    a.cmp_imm(2, 6)
+    a.b_cond("lt", "es_tail_loop")
+
+    a.label("es_loop6")
+    a.ldp_q_post(0, 1, 0, 32)   # tA, tB
+    a.ldr_q(2, 0, 0)            # tC
+    a.add_imm(0, 0, 16)         # x0 += 48 total
+    a.fmul_2d(19, 17, 0)        # uA
+    a.fmul_2d(20, 17, 1)        # uB
+    a.fmul_2d(21, 17, 2)        # uC
+    a.fmul_2d(22, 18, 19)       # zA
+    a.fmul_2d(23, 18, 20)       # zB
+    a.fmul_2d(24, 18, 21)       # zC
+
+    # 3-way Taylor E -> v25, v26, v27
+    a.ldr_c(0, "E_C10")
+    a.mov_16b(1, 0)
+    a.mov_16b(2, 0)
+    ca, cb, cc, na, nb, nc = 0, 1, 2, 3, 4, 5
+    for k in range(9, 0, -1):
+        a.ldr_c(na, f"E_C{k}")
+        a.mov_16b(nb, na)
+        a.mov_16b(nc, na)
+        a.fmla_2d(na, ca, 22)
+        a.fmla_2d(nb, cb, 23)
+        a.fmla_2d(nc, cc, 24)
+        ca, na = na, ca
+        cb, nb = nb, cb
+        cc, nc = nc, cc
+    assert ca == 3 and cb == 4 and cc == 5
+    a.fmul_2d(25, 19, 3)
+    a.fmul_2d(26, 20, 4)
+    a.fmul_2d(27, 21, 5)
+    a.fneg_2d(25, 25)           # E_tay_A
+    a.fneg_2d(26, 26)           # E_tay_B
+    a.fneg_2d(27, 27)           # E_tay_C
+
+    # Inlined 3-way ln_2d(1+zA, 1+zB, 1+zC) -> v0, v1, v2
+    a.ldr_c(6, "ONE")
+    a.fadd_2d(0, 6, 22)
+    a.fadd_2d(1, 6, 23)
+    a.fadd_2d(2, 6, 24)
+    a.ushr_2d(19, 0, 52)
+    a.ushr_2d(20, 1, 52)
+    a.ushr_2d(21, 2, 52)
+    a.ldr_c(6, "I64_1023")
+    a.sub_2d(19, 19, 6)         # eA
+    a.sub_2d(20, 20, 6)         # eB
+    a.sub_2d(21, 21, 6)         # eC
+    a.ldr_c(6, "MANT_MASK")
+    a.and_16b(0, 0, 6)
+    a.and_16b(1, 1, 6)
+    a.and_16b(2, 2, 6)
+    a.ldr_c(6, "ONE_BITS")
+    a.orr_16b(0, 0, 6)
+    a.orr_16b(1, 1, 6)
+    a.orr_16b(2, 2, 6)
+    a.ldr_c(6, "SQRT2")
+    a.fcmgt_2d(3, 0, 6)
+    a.fcmgt_2d(4, 1, 6)
+    a.fcmgt_2d(5, 2, 6)
+    a.sub_2d(19, 19, 3)
+    a.sub_2d(20, 20, 4)
+    a.sub_2d(21, 21, 5)
+    a.ldr_c(6, "HALF")
+    a.fmul_2d(11, 0, 6)
+    a.fmul_2d(12, 1, 6)
+    a.fmul_2d(13, 2, 6)
+    a.bsl_16b(3, 11, 0)
+    a.bsl_16b(4, 12, 1)
+    a.bsl_16b(5, 13, 2)
+    a.ldr_c(6, "ONE")
+    a.fsub_2d(0, 3, 6)
+    a.fsub_2d(1, 4, 6)
+    a.fsub_2d(2, 5, 6)
+    a.fadd_2d(11, 3, 6)
+    a.fadd_2d(12, 4, 6)
+    a.fadd_2d(13, 5, 6)
+    a.fdiv_2d(0, 0, 11)         # sA
+    a.fdiv_2d(1, 1, 12)         # sB
+    a.fdiv_2d(2, 2, 13)         # sC
+    a.fmul_2d(3, 0, 0)          # wA
+    a.fmul_2d(4, 1, 1)          # wB
+    a.fmul_2d(5, 2, 2)          # wC
+
+    a.ldr_c(11, "LN_INV19")
+    a.mov_16b(12, 11)
+    a.mov_16b(13, 11)
+    ca, cb, cc, na, nb, nc = 11, 12, 13, 28, 29, 30
+    for denom in (17, 15, 13, 11, 9, 7, 5, 3):
+        a.ldr_c(na, f"LN_INV{denom}")
+        a.mov_16b(nb, na)
+        a.mov_16b(nc, na)
+        a.fmla_2d(na, ca, 3)
+        a.fmla_2d(nb, cb, 4)
+        a.fmla_2d(nc, cc, 5)
+        ca, na = na, ca
+        cb, nb = nb, cb
+        cc, nc = nc, cc
+    assert ca == 11 and cb == 12 and cc == 13
+    a.fadd_2d(0, 0, 0)
+    a.fadd_2d(1, 1, 1)
+    a.fadd_2d(2, 2, 2)
+    a.fmul_2d(28, 0, 3)
+    a.fmul_2d(29, 1, 4)
+    a.fmul_2d(30, 2, 5)
+    a.fmla_2d(0, 28, 11)
+    a.fmla_2d(1, 29, 12)
+    a.fmla_2d(2, 30, 13)
+    a.scvtf_2d(19, 19)
+    a.scvtf_2d(20, 20)
+    a.scvtf_2d(21, 21)
+    a.ldr_c(6, "LN2_LO")
+    a.fmla_2d(0, 19, 6)
+    a.fmla_2d(1, 20, 6)
+    a.fmla_2d(2, 21, 6)
+    a.ldr_c(7, "LN2_HI")
+    a.fmla_2d(0, 19, 7)
+    a.fmla_2d(1, 20, 7)
+    a.fmla_2d(2, 21, 7)
+
+    # Select E_A, E_B, E_C
+    a.ldr_c(6, "B_SAFE")
+    a.fmaxnm_2d(6, 18, 6)
+    a.fdiv_2d(3, 0, 6)
+    a.fdiv_2d(4, 1, 6)
+    a.fdiv_2d(5, 2, 6)
+    a.fneg_2d(3, 3)
+    a.fneg_2d(4, 4)
+    a.fneg_2d(5, 5)
+    a.ldr_c(7, "Z_THRESH")
+    a.fcmgt_2d(0, 22, 7)
+    a.fcmgt_2d(1, 23, 7)
+    a.fcmgt_2d(2, 24, 7)
+    a.bsl_16b(0, 3, 25)         # E_A
+    a.bsl_16b(1, 4, 26)         # E_B
+    a.bsl_16b(2, 5, 27)         # E_C
+
+    # Inlined 3-way exp_2d(E_A, E_B, E_C) -> gA, gB, gC
+    a.ldr_c(6, "EXP_MIN")
+    a.fmax_2d(0, 0, 6)
+    a.fmax_2d(1, 1, 6)
+    a.fmax_2d(2, 2, 6)
+    a.ldr_c(6, "EXP_MAX")
+    a.fmin_2d(0, 0, 6)
+    a.fmin_2d(1, 1, 6)
+    a.fmin_2d(2, 2, 6)
+    a.ldr_c(6, "INV_LN2")
+    a.fmul_2d(3, 0, 6)
+    a.fmul_2d(4, 1, 6)
+    a.fmul_2d(5, 2, 6)
+    a.frintn_2d(3, 3)
+    a.frintn_2d(4, 4)
+    a.frintn_2d(5, 5)
+    a.fcvtzs_2d(19, 3)
+    a.fcvtzs_2d(20, 4)
+    a.fcvtzs_2d(21, 5)
+    a.ldr_c(6, "LN2_HI")
+    a.fmls_2d(0, 3, 6)
+    a.fmls_2d(1, 4, 6)
+    a.fmls_2d(2, 5, 6)
+    a.ldr_c(6, "LN2_LO")
+    a.fmls_2d(0, 3, 6)
+    a.fmls_2d(1, 4, 6)
+    a.fmls_2d(2, 5, 6)
+
+    a.ldr_c(3, "EXP_C13")
+    a.mov_16b(4, 3)
+    a.mov_16b(5, 3)
+    ca, cb, cc, na, nb, nc = 3, 4, 5, 11, 12, 13
+    for k in range(12, -1, -1):
+        a.ldr_c(na, f"EXP_C{k}")
+        a.mov_16b(nb, na)
+        a.mov_16b(nc, na)
+        a.fmla_2d(na, ca, 0)
+        a.fmla_2d(nb, cb, 1)
+        a.fmla_2d(nc, cc, 2)
+        ca, na = na, ca
+        cb, nb = nb, cb
+        cc, nc = nc, cc
+    assert ca == 11 and cb == 12 and cc == 13
+
+    a.sshr_2d(22, 19, 1)
+    a.sshr_2d(23, 20, 1)
+    a.sshr_2d(24, 21, 1)
+    a.sub_2d(25, 19, 22)
+    a.sub_2d(26, 20, 23)
+    a.sub_2d(27, 21, 24)
+    a.ldr_c(31, "I64_1023")
+    a.add_2d(22, 22, 31)
+    a.add_2d(23, 23, 31)
+    a.add_2d(24, 24, 31)
+    a.add_2d(25, 25, 31)
+    a.add_2d(26, 26, 31)
+    a.add_2d(27, 27, 31)
+    a.shl_2d(22, 22, 52)
+    a.shl_2d(23, 23, 52)
+    a.shl_2d(24, 24, 52)
+    a.shl_2d(25, 25, 52)
+    a.shl_2d(26, 26, 52)
+    a.shl_2d(27, 27, 52)
+    a.fmul_2d(0, 11, 22)
+    a.fmul_2d(1, 12, 23)
+    a.fmul_2d(2, 13, 24)
+    a.fmul_2d(0, 0, 25)
+    a.fmul_2d(1, 1, 26)
+    a.fmul_2d(2, 2, 27)
+
+    # Load qA, qB, qC and accumulate into 3 independent .2d accumulators (v8, v9, v10)
+    a.ldp_q_post(3, 4, 1, 32)
+    a.ldr_q(5, 1, 0)
+    a.add_imm(1, 1, 16)
+    a.fmul_2d(0, 16, 0)
+    a.fmul_2d(1, 16, 1)
+    a.fmul_2d(2, 16, 2)
+    a.fsub_2d(0, 0, 3)
+    a.fsub_2d(1, 1, 4)
+    a.fsub_2d(2, 2, 5)
+    a.fmla_2d(8, 0, 0)
+    a.fmla_2d(9, 1, 1)
+    a.fmla_2d(10, 2, 2)
+
+    a.sub_imm(2, 2, 6)
+    a.cmp_imm(2, 6)
+    a.b_cond("ge", "es_loop6")
+
+    # ---- Tail loop for remaining 0..5 observations ----
+    a.label("es_tail_loop")
+    a.cbz(2, "es_done")
+    a.cmp_imm(2, 1)
+    a.b_cond("eq", "es_tail_odd")
+    a.ldr_q(27, 0, 0); a.add_imm(0, 0, 16)
+    a.ldr_q(26, 1, 0); a.add_imm(1, 1, 16)
     a.ldr_c(28, "ONE")
+    a.sub_imm(2, 2, 2)
+    a.b("es_tail_eval")
 
-    a.label("es_loop")
-    a.add_imm(4, 19, 1)
-    a.cmp_reg(4, 2)
-    a.b_cond("gt", "es_done")
-    a.b_cond("eq", "es_odd")
-
-    a.lsl_imm(5, 19, 3)
-    a.ldr_q_reg(27, 0, 5)
-    a.ldr_q_reg(26, 1, 5)
-    a.b("es_eval")
-
-    a.label("es_odd")
-    a.lsl_imm(5, 19, 3)
-    a.ldr_d_reg(27, 0, 5)
-    a.dup_2d_lane0(27, 27)
-    a.ldr_d_reg(26, 1, 5)
-    a.dup_2d_lane0(26, 26)
+    a.label("es_tail_odd")
+    a.ldr_d(27, 0, 0); a.dup_2d_lane0(27, 27)
+    a.ldr_d(26, 1, 0); a.dup_2d_lane0(26, 26)
     a.ldr_c(28, "LANE_MASK_10")
+    a.mov_imm64(2, 0)
 
-    a.label("es_eval")
-    # Compute only E -> exp_2d -> q_hat -> r^2
-    a.fmul_2d(19, 17, 27)       # u = D_i * t
-    a.fmul_2d(20, 18, 19)       # z = b * u
+    a.label("es_tail_eval")
+    a.fmul_2d(19, 17, 27)
+    a.fmul_2d(20, 18, 19)
     a.ldr_c(1, "ONE")
-    a.fadd_2d(21, 1, 20)        # 1 + z
-
-    # Taylor E -> v29
+    a.fadd_2d(21, 1, 20)
     a.ldr_c(2, "E_C10")
     cur, nxt = 2, 3
     for k in range(9, 0, -1):
@@ -884,48 +1388,46 @@ def emit_eval_sse_only(a: Asm) -> None:
         cur, nxt = nxt, cur
     a.fmul_2d(29, 19, 3)
     a.fneg_2d(29, 29)
-
-    # Log E -> v2
     a.mov_16b(0, 21)
     a.bl("ln_2d")
     a.ldr_c(1, "B_SAFE")
     a.fmaxnm_2d(1, 18, 1)
     a.fdiv_2d(2, 0, 1)
     a.fneg_2d(2, 2)
-
     a.ldr_c(4, "Z_THRESH")
     a.fcmgt_2d(0, 20, 4)
-    a.bsl_16b(0, 2, 29)         # E
-    a.bl("exp_2d")              # g
-    a.fmul_2d(0, 16, 0)         # q_hat
-    a.fsub_2d(0, 0, 26)         # r
-    a.fmul_2d(0, 0, 28)         # mask
-    a.fmla_2d(8, 0, 0)          # sse += r^2
-
-    a.add_imm(19, 19, 2)
-    a.b("es_loop")
+    a.bsl_16b(0, 2, 29)
+    a.bl("exp_2d")
+    a.fmul_2d(0, 16, 0)
+    a.fsub_2d(0, 0, 26)
+    a.fmul_2d(0, 0, 28)
+    a.fmla_2d(8, 0, 0)
+    a.b("es_tail_loop")
 
     a.label("es_done")
+    a.fadd_2d(8, 8, 9)
+    a.fadd_2d(8, 8, 10)
     a.faddp_d(0, 8)
-    a.ldp_off(19, 20, SP, 16)
-    a.ldr_q(8, SP, 0)
-    a.add_imm(SP, SP, 32)
+    a.ldp_q_off(8, 9, SP, 0)
+    a.ldp_q_off(10, 11, SP, 32)
+    a.ldp_q_off(12, 13, SP, 64)
+    a.add_imm(SP, SP, 96)
     a.ldp_post(29, 30, SP, 16)
     a.ret()
 
 
 def emit_chol_solve(a: Asm) -> None:
-    """Solve damped (H + lam*diag(max(H_ii, 1e-12))) * delta = -g via Cholesky.
+    """Full 3-variable box KKT active-set damped Cholesky solve:
+    (H + lam*diag(max(H_ii, 1e-12))) * delta = -g, with active rows/cols pinned to I and g_j=0.
     Args:
       x0 = buf_ptr ([sse, g0, g1, g2, h00, h01, h02, h11, h12, h22])
-      x1 = fix_b (0 => 3x3 solve; 1 => 2x2 solve with delta2=0)
+      x1 = act_mask (bit0=qi pinned, bit1=Di pinned, bit2=b pinned)
       d0 = lambda
     Returns:
       x0 = 0 (ok) or 1 (singular)
       d0 = delta0, d1 = delta1, d2 = delta2
     """
     a.label("chol_solve")
-    # Load H and g
     a.ldr_d(16, 0, 8)           # g0
     a.ldr_d(17, 0, 16)          # g1
     a.ldr_d(18, 0, 24)          # g2
@@ -947,27 +1449,34 @@ def emit_chol_solve(a: Asm) -> None:
     a.fmaxnm_d(1, 24, 25)
     a.fmadd_d(24, 0, 1, 24)     # a22
 
-    # L00 = sqrt(a00)
+    # Apply 3-bit KKT active-set mask (pin active variable row/col to identity, g=0)
+    a.ldr_cd(1, "ONE")
+    a.ldr_cd(2, "ZERO")
+    a.mov_imm64(2, 1); a.and_reg(3, 1, 2); a.cbz(3, "cs_chk1")
+    a.fmov_d(19, 1); a.fmov_d(20, 2); a.fmov_d(21, 2); a.fmov_d(16, 2)
+    a.label("cs_chk1")
+    a.mov_imm64(2, 2); a.and_reg(3, 1, 2); a.cbz(3, "cs_chk2")
+    a.fmov_d(22, 1); a.fmov_d(20, 2); a.fmov_d(23, 2); a.fmov_d(17, 2)
+    a.label("cs_chk2")
+    a.mov_imm64(2, 4); a.and_reg(3, 1, 2); a.cbz(3, "cs_fac")
+    a.fmov_d(24, 1); a.fmov_d(21, 2); a.fmov_d(23, 2); a.fmov_d(18, 2)
+
+    a.label("cs_fac")
+    # L00 = sqrt(a00) (le is true for <= OR NaN)
     a.fcmp_d(19, 26)
     a.b_cond("le", "cs_sing")
     a.fsqrt_d(3, 19)            # d3 = L00
 
     # L10 = a01 / L00
     a.fdiv_d(4, 20, 3)          # d4 = L10
-    # pivot1 = a11 - L10^2
     a.fmsub_d(5, 4, 4, 22)
     a.fcmp_d(5, 26)
     a.b_cond("le", "cs_sing")
     a.fsqrt_d(5, 5)             # d5 = L11
 
-    a.cbnz(1, "cs_2x2")
-
-    # 3x3 Cholesky continuation
     a.fdiv_d(6, 21, 3)          # d6 = L20 = a02 / L00
-    # L21 = (a12 - L20*L10) / L11
     a.fmsub_d(7, 6, 4, 23)
     a.fdiv_d(7, 7, 5)           # d7 = L21
-    # pivot2 = a22 - L20^2 - L21^2
     a.fmsub_d(27, 6, 6, 24)
     a.fmsub_d(27, 7, 7, 27)
     a.fcmp_d(27, 26)
@@ -986,25 +1495,12 @@ def emit_chol_solve(a: Asm) -> None:
     a.fdiv_d(18, 18, 27)        # y2 = (-g2 - L20*y0 - L21*y1) / L22
 
     # Back solve L^T delta = y
-    a.fdiv_d(2, 18, 27)         # d2 = delta2 = y2 / L22
+    a.fdiv_d(2, 18, 27)         # d2 = delta2
     a.fmsub_d(1, 7, 2, 17)
-    a.fdiv_d(1, 1, 5)           # d1 = delta1 = (y1 - L21*delta2) / L11
+    a.fdiv_d(1, 1, 5)           # d1 = delta1
     a.fmsub_d(0, 4, 1, 16)
     a.fmsub_d(0, 6, 2, 0)
-    a.fdiv_d(0, 0, 3)           # d0 = delta0 = (y0 - L10*delta1 - L20*delta2) / L00
-    a.mov_imm64(0, 0)
-    a.ret()
-
-    a.label("cs_2x2")
-    a.fneg_d(16, 16)
-    a.fdiv_d(16, 16, 3)         # y0
-    a.fneg_d(17, 17)
-    a.fmsub_d(17, 4, 16, 17)
-    a.fdiv_d(17, 17, 5)         # y1
-    a.fdiv_d(1, 17, 5)          # d1 = delta1 = y1 / L11
-    a.fmsub_d(0, 4, 1, 16)
-    a.fdiv_d(0, 0, 3)           # d0 = delta0 = (y0 - L10*delta1) / L00
-    a.ldr_cd(2, "ZERO")         # d2 = 0.0
+    a.fdiv_d(0, 0, 3)           # d0 = delta0
     a.mov_imm64(0, 0)
     a.ret()
 
@@ -1013,8 +1509,128 @@ def emit_chol_solve(a: Asm) -> None:
     a.ret()
 
 
+def emit_kkt_mask_and_cos(a: Asm) -> None:
+    """Compute 3-bit KKT active-set mask and Bates-Watts projected-gradient orthogonality cosine.
+    Args:
+      x0 = buf_ptr ([sse, g0, g1, g2, h00, h01, h02, h11, h12, h22])
+      x1 = fix_b (0 or 1)
+      d0 = qi, d1 = Di, d2 = b, d3 = q_min, d4 = q_max, d5 = b_max
+    Returns:
+      x0 = act_mask (bit0=qi, bit1=Di, bit2=b)
+      d0 = max_cos (NaN if sse non-finite/<0; 0.0 if sse<=1e-30 or all pinned; else max_j |g_j|/sqrt(max(h_jj,1e-30)*sse))
+    Preserves x19..x27, d8..d15.
+    """
+    a.label("kkt_mask_and_cos")
+    a.mov_imm64(2, 0)           # act_mask = 0
+
+    # pin0: (qi <= q_min && g0 > 0) || (qi >= q_max && g0 < 0)
+    a.ldr_d(16, 0, 8)           # g0
+    a.fcmp_d(0, 3)              # qi vs q_min
+    a.b_cond("hi", "kkt_chk_qmax")
+    a.fcmp_d_zero(16)
+    a.b_cond("le", "kkt_chk_qmax")
+    a.add_imm(2, 2, 1)
+    a.b("kkt_p1")
+    a.label("kkt_chk_qmax")
+    a.fcmp_d(4, 0)              # q_max vs qi (hi => q_max > qi or NaN)
+    a.b_cond("hi", "kkt_p1")
+    a.fcmp_d_zero(16)
+    a.b_cond("pl", "kkt_p1")    # pl => g0 >= 0 or NaN
+    a.add_imm(2, 2, 1)
+
+    # pin1: (Di <= 1e-5 && g1 > 0) || (Di >= 50.0 && g1 < 0)
+    a.label("kkt_p1")
+    a.ldr_d(17, 0, 16)          # g1
+    a.ldr_cd(6, "EPS_1E_5")
+    a.fcmp_d(1, 6)
+    a.b_cond("hi", "kkt_chk_dmax")
+    a.fcmp_d_zero(17)
+    a.b_cond("le", "kkt_chk_dmax")
+    a.add_imm(2, 2, 2)
+    a.b("kkt_p2")
+    a.label("kkt_chk_dmax")
+    a.ldr_cd(6, "D_FIT_MAX")
+    a.fcmp_d(6, 1)
+    a.b_cond("hi", "kkt_p2")
+    a.fcmp_d_zero(17)
+    a.b_cond("pl", "kkt_p2")
+    a.add_imm(2, 2, 2)
+
+    # pin2: fix_b || (b <= 0 && g2 > 0) || (b >= b_max && g2 < 0)
+    a.label("kkt_p2")
+    a.ldr_d(18, 0, 24)          # g2
+    a.cbnz(1, "kkt_set_p2")
+    a.fcmp_d_zero(2)
+    a.b_cond("hi", "kkt_chk_bmax")
+    a.fcmp_d_zero(18)
+    a.b_cond("le", "kkt_chk_bmax")
+    a.b("kkt_set_p2")
+    a.label("kkt_chk_bmax")
+    a.fcmp_d(5, 2)
+    a.b_cond("hi", "kkt_cos")
+    a.fcmp_d_zero(18)
+    a.b_cond("pl", "kkt_cos")
+    a.label("kkt_set_p2")
+    a.add_imm(2, 2, 4)
+
+    # Compute Bates-Watts orthogonality cosine
+    a.label("kkt_cos")
+    a.ldr_uoff(3, 0, 0)         # raw bits of sse
+    a.mov_imm64(4, 0x7FF0000000000000)
+    a.and_reg(5, 3, 4)
+    a.cmp_reg(5, 4)
+    a.b_cond("eq", "kkt_nan")
+    a.ldr_d(19, 0, 0)           # sse
+    a.fcmp_d_zero(19)
+    a.b_cond("mi", "kkt_nan")   # sse < 0
+    a.ldr_cd(20, "EPS_1E_30")
+    a.fmul_d(24, 4, 4)          # q_max^2
+    a.ldr_cd(25, "EPS_1E_28")
+    a.fmul_d(24, 24, 25)        # q_max^2 * 1e-28
+    a.fmaxnm_d(24, 24, 20)      # sse_zero = max(1e-30, q_max^2 * 1e-28)
+    a.fcmp_d(19, 24)
+    a.b_cond("ls", "kkt_zero")  # sse <= sse_zero (ordered, exact zero-residual fit)
+    a.cmp_imm(2, 7)
+    a.b_cond("eq", "kkt_zero")  # all 3 variables KKT-pinned
+
+    a.ldr_cd(21, "ZERO")        # d21 = mc = 0.0
+    for bit, g_reg, h_off, nxt_lbl in (
+        (1, 16, 32, "kkt_c1"),
+        (2, 17, 56, "kkt_c2"),
+        (4, 18, 72, "kkt_cdone"),
+    ):
+        a.mov_imm64(6, bit)
+        a.and_reg(6, 2, 6)
+        a.cbnz(6, nxt_lbl)
+        a.ldr_d(22, 0, h_off)
+        a.fmaxnm_d(22, 22, 20)
+        a.fmul_d(22, 22, 19)
+        a.fsqrt_d(22, 22)
+        a.fabs_d(23, g_reg)
+        a.fdiv_d(23, 23, 22)
+        a.fmax_2d(21, 21, 23)   # NaN-propagating max in lane 0!
+        a.label(nxt_lbl)
+
+    a.mov(0, 2)
+    a.fmov_d(0, 21)
+    a.ret()
+
+    a.label("kkt_zero")
+    a.mov(0, 2)
+    a.ldr_cd(0, "ZERO")
+    a.ret()
+
+    a.label("kkt_nan")
+    a.mov(0, 2)
+    a.mov_imm64(3, 0x7FF8000000000000)
+    a.fmov_d_x(0, 3)
+    a.ret()
+
+
 def emit_lm_solve(a: Asm) -> None:
-    """Levenberg-Marquardt NLLS solver for 1 well (3-param or fixed-b 2-param).
+    """Full 3-variable box KKT active-set Levenberg-Marquardt NLLS solver with
+    true Bates-Watts stationarity convergence check (never declares stall as converged!).
+    Uses ordered NaN-rejecting branches (b.pl/b.mi/b.ls) matching C IEEE-754 parity.
     Args:
       x0 = t_ptr, x1 = q_ptr, x2 = n_obs, x3 = fix_b (0 or 1), x4 = max_iter
       d0 = init_qi, d1 = init_Di, d2 = init_b, d3 = q0 (for bounds), d4 = b_max, d5 = tol
@@ -1025,9 +1641,9 @@ def emit_lm_solve(a: Asm) -> None:
     a.label("lm_solve")
     a.stp_pre(29, 30, SP, -16)
     # Stack frame: 256 bytes
-    # [0..79]   eval_normals buffer (10 doubles)
-    # [80..159] saved x19..x27 (9*8=72, padded to 80)
-    # [160..223] saved d8..d15 (8*8=64)
+    # [0..79]    eval_normals buffer (10 doubles)
+    # [80..159]  saved x19..x27
+    # [160..223] saved d8..d15
     # [224..255] locals: [224]=q_min, [232]=q_max, [240]=b_max, [248]=tol
     a.sub_imm(SP, SP, 256)
     a.stp_off(19, 20, SP, 80)
@@ -1038,7 +1654,6 @@ def emit_lm_solve(a: Asm) -> None:
     for i, dr in enumerate(range(8, 16)):
         a.str_d(dr, SP, 160 + i * 8)
 
-    # Save args
     a.mov(19, 0)                # t_ptr
     a.mov(20, 1)                # q_ptr
     a.mov(21, 2)                # n_obs
@@ -1059,12 +1674,11 @@ def emit_lm_solve(a: Asm) -> None:
     a.str_d(4, SP, 240)         # b_max
     a.str_d(5, SP, 248)         # tol
 
-    # Current params in callee-saved d8=qi, d9=Di, d10=b, d11=sse, d12=lam, d13=sqrt_tol
+    # Current params in callee-saved d8=qi, d9=Di, d10=b, d11=sse, d12=lam, d13=max_cos
     a.fmov_d(8, 0)
     a.fmov_d(9, 1)
     a.fmov_d(10, 2)
     a.ldr_cd(12, "LAM_INIT")
-    a.fsqrt_d(13, 5)            # sqrt(tol)
 
     # Clamp initial params
     a.ldr_d(6, SP, 224)
@@ -1082,7 +1696,6 @@ def emit_lm_solve(a: Asm) -> None:
     a.fminnm_d(10, 10, 6)
 
     a.label("lm_init_eval")
-    # Initial eval_normals -> [SP + 0..79]
     a.mov(0, 19); a.mov(1, 20); a.mov(2, 21); a.mov(3, SP)
     a.fmov_d(0, 8); a.fmov_d(1, 9); a.fmov_d(2, 10)
     a.bl("eval_normals")
@@ -1092,34 +1705,30 @@ def emit_lm_solve(a: Asm) -> None:
     a.label("lm_loop")
     a.cmp_reg(24, 23)
     a.b_cond("ge", "lm_done")
+
+    # Compute 3-bit KKT active-set mask (x27) & Bates-Watts max_cos (d13)
+    a.mov(0, SP); a.mov(1, 22)
+    a.fmov_d(0, 8); a.fmov_d(1, 9); a.fmov_d(2, 10)
+    a.ldr_d(3, SP, 224); a.ldr_d(4, SP, 232); a.ldr_d(5, SP, 240)
+    a.bl("kkt_mask_and_cos")
+    a.mov(27, 0)                # x27 = act_mask
+    a.fmov_d(13, 0)             # d13 = max_cos
+
+    # True KKT stationarity check: max_cos < 1e-8 (cos^2 < 1e-16 machine eps; mi rejects NaN!)
+    a.ldr_cd(5, "EPS_1E_8")
+    a.fcmp_d(13, 5)
+    a.b_cond("mi", "lm_conv")
+
     a.add_imm(24, 24, 1)        # iters++
 
-    # Solve damped normal equations with exact KKT active-set projection on b-bounds:
-    # If fix_b == 0 and ((b <= 0 and g2 > 0) or (b >= b_max and g2 < 0)), fix b for this step!
-    a.mov(1, 22)                # fix_b_eff = fix_b
-    a.cbnz(1, "lm_do_chol")
-    a.ldr_d(2, SP, 24)          # d2 = g2
-    a.fcmp_d_zero(10)           # b == 0?
-    a.b_cond("gt", "lm_chk_bmax")
-    a.fcmp_d_zero(2)            # g2 > 0 -> descent wants b < 0
-    a.b_cond("le", "lm_do_chol")
-    a.mov_imm64(1, 1)
-    a.b("lm_do_chol")
-    a.label("lm_chk_bmax")
-    a.ldr_d(3, SP, 240)         # b_max
-    a.fcmp_d(10, 3)             # b >= b_max?
-    a.b_cond("lt", "lm_do_chol")
-    a.fcmp_d_zero(2)            # g2 < 0 -> descent wants b > b_max
-    a.b_cond("ge", "lm_do_chol")
-    a.mov_imm64(1, 1)
-
-    a.label("lm_do_chol")
+    # Solve active-set damped normal equations
     a.mov(0, SP)
+    a.mov(1, 27)                # act_mask
     a.fmov_d(0, 12)             # lambda
     a.bl("chol_solve")
     a.cbnz(0, "lm_reject")
 
-    # Candidate theta_new = clamp(theta + delta) in d14=qi_new, d15=Di_new, d26=b_new
+    # Candidate theta_new = clamp(theta + delta) in d14=qi_new, d15=Di_new, x26=b_new bits
     a.fadd_d(14, 8, 0)
     a.ldr_d(6, SP, 224)
     a.fmaxnm_d(14, 14, 6)
@@ -1141,24 +1750,21 @@ def emit_lm_solve(a: Asm) -> None:
     a.fminnm_d(26, 26, 6)
 
     a.label("lm_eval_trial")
-    # Save d26 across call? eval_sse_only clobbers v26! Store b_new at [SP + 216]? No, 160+64=224.
-    # Let's use a scratch slot? Wait: we only need 8 bytes; let's check stack or stash in x26 via fmov_x_d!
-    a.fmov_x_d(26, 26)          # x26 = bit-exact b_new (preserved across calls!)
+    a.fmov_x_d(26, 26)          # x26 = bit-exact b_new
     a.mov(0, 19); a.mov(1, 20); a.mov(2, 21)
     a.fmov_d(0, 14); a.fmov_d(1, 15); a.fmov_d_x(2, 26)
     a.bl("eval_sse_only")       # d0 = sse_new
 
-    # Check if sse_new < sse
+    # Ordered NaN-rejecting check: accept ONLY if sse_new < sse (pl => >= or NaN -> reject!)
     a.fcmp_d(0, 11)
-    a.b_cond("ge", "lm_reject")
+    a.b_cond("pl", "lm_reject")
 
-    # Accepted! Compute rel_imp = (sse - sse_new) / max(sse, 1e-30)
+    # Accepted! Compute rel_imp and max_step (saved in x27/d14? Recompute normals first, keep in d14, d15!)
     a.fsub_d(1, 11, 0)
     a.ldr_cd(2, "EPS_1E_30")
     a.fmaxnm_d(2, 11, 2)
     a.fdiv_d(1, 1, 2)           # d1 = rel_imp
 
-    # Compute max relative param change
     a.fsub_d(2, 14, 8); a.fabs_d(2, 2)
     a.ldr_cd(6, "EPS_1E_12")
     a.fmaxnm_d(3, 8, 6); a.fdiv_d(2, 2, 3)      # |dq|/q
@@ -1179,22 +1785,33 @@ def emit_lm_solve(a: Asm) -> None:
     a.ldr_cd(5, "EPS_1E_12")
     a.fmaxnm_d(12, 12, 5)
 
-    # Check convergence: rel_imp < 1e-15 OR (rel_imp < tol AND max_step < 1e-9)
-    a.ldr_cd(5, "EPS_1E_15")
-    a.fcmp_d(1, 5)
-    a.b_cond("lt", "lm_conv")
-    a.ldr_d(5, SP, 248)         # tol
-    a.fcmp_d(1, 5)
-    a.b_cond("ge", "lm_recompute_J")
-    a.ldr_cd(5, "EPS_1E_9")
-    a.fcmp_d(2, 5)              # max_step < 1e-9
-    a.b_cond("lt", "lm_conv")
+    # Save rel_imp (d14) and max_step (d15) across eval_normals & kkt_mask_and_cos
+    a.fmov_d(14, 1)
+    a.fmov_d(15, 2)
 
-    a.label("lm_recompute_J")
     a.mov(0, 19); a.mov(1, 20); a.mov(2, 21); a.mov(3, SP)
     a.fmov_d(0, 8); a.fmov_d(1, 9); a.fmov_d(2, 10)
     a.bl("eval_normals")
     a.ldr_d(11, SP, 0)
+
+    a.mov(0, SP); a.mov(1, 22)
+    a.fmov_d(0, 8); a.fmov_d(1, 9); a.fmov_d(2, 10)
+    a.ldr_d(3, SP, 224); a.ldr_d(4, SP, 232); a.ldr_d(5, SP, 240)
+    a.bl("kkt_mask_and_cos")    # d0 = new_cos
+
+    # Converged if new_cos < 1e-8 OR (rel_imp < tol AND max_step < 1e-9 AND new_cos < 1e-6)
+    a.ldr_cd(5, "EPS_1E_8")
+    a.fcmp_d(0, 5)
+    a.b_cond("mi", "lm_conv")
+    a.ldr_d(5, SP, 248)         # tol
+    a.fcmp_d(14, 5)             # rel_imp < tol?
+    a.b_cond("pl", "lm_loop")
+    a.ldr_cd(5, "EPS_1E_9")
+    a.fcmp_d(15, 5)             # max_step < 1e-9?
+    a.b_cond("pl", "lm_loop")
+    a.ldr_cd(5, "EPS_1E_6")
+    a.fcmp_d(0, 5)              # new_cos < 1e-6?
+    a.b_cond("mi", "lm_conv")
     a.b("lm_loop")
 
     a.label("lm_reject")
@@ -1202,8 +1819,13 @@ def emit_lm_solve(a: Asm) -> None:
     a.fmul_d(12, 12, 5)
     a.ldr_cd(5, "LAM_MAX")
     a.fcmp_d(12, 5)
-    a.b_cond("le", "lm_loop")
-    # Hit lam > 1e12 => stationary point / boundary
+    a.b_cond("ls", "lm_loop")   # ordered lam <= 1e12 -> keep trying
+    # Damping exhausted: ONLY declare converged if true Bates-Watts max_cos < 1e-6!
+    a.ldr_cd(5, "EPS_1E_6")
+    a.fcmp_d(13, 5)
+    a.b_cond("mi", "lm_conv")
+    a.b("lm_done")              # STALLED -> conv stays 0!
+
     a.label("lm_conv")
     a.mov_imm64(25, 1)
 
@@ -1244,8 +1866,9 @@ def emit_compute_eur(a: Asm) -> None:
     a.fmov_d(11, 3); a.fmov_d(12, 4); a.fmov_d(13, 5)
 
     # Determine switch time t_s (d14), q_s (d15), D_term (saved at [SP+64])
-    # Case A: b <= 1e-9 -> exponential all the way: t_s = 0, q_s = q_i, D_term = D_i
-    a.ldr_cd(0, "EPS_1E_9")
+    # Case A: b <= 1e-15 -> exponential limit: t_s = 0, q_s = q_i, D_term = max(D_i, d_min)
+    # (For b > 1e-15, e.g. b = 1e-9, keep exact hyperbolic Taylor integral in eur_hyp_integral!)
+    a.ldr_cd(0, "EPS_1E_15")
     a.fcmp_d(10, 0)
     a.b_cond("le", "eur_exp_only")
 
@@ -1320,10 +1943,10 @@ def emit_compute_eur(a: Asm) -> None:
     a.str_d(0, SP, 80)
 
     # Infinite-horizon EUR with D_min guard
-    # If d_min > 0 OR b <= 1e-9: I_h(t_s) + q_s / D_term
+    # If d_min > 0 OR b <= 1e-15: I_h(t_s) + q_s / D_term
     a.fcmp_d_zero(11)
     a.b_cond("gt", "eur_inf_guarded")
-    a.ldr_cd(0, "EPS_1E_9")
+    a.ldr_cd(0, "EPS_1E_15")
     a.fcmp_d(10, 0)
     a.b_cond("le", "eur_inf_guarded")
     # Unbounded guard disabled (d_min == 0): if b < 1 -> q_i/(D_i*(1-b)), else 0/huge
@@ -1563,18 +2186,39 @@ def emit_main_program(a: Asm) -> None:
     a.b_cond("lt", "exit_2")
     a.str_uoff(22, SP, 384)     # in_size
 
-    # mmap(0, in_size, PROT_READ=1, MAP_PRIVATE=2, fd_in, 0) -> syscall 197
+    # Private anonymous read-copy buffer:
+    # mmap(0, in_size, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANON=0x1002, -1, 0)
     a.mov_imm64(0, 0)
     a.mov(1, 22)
-    a.mov_imm64(2, 1)
-    a.mov_imm64(3, 2)
-    a.mov(4, 21)
+    a.mov_imm64(2, 3)
+    a.mov_imm64(3, 0x1002)
+    a.mov_imm64(4, 0xFFFFFFFFFFFFFFFF)
     a.mov_imm64(5, 0)
     a.mov_imm64(16, 197)        # SYS_mmap
     a.svc(0x80)
     a.b_cond("cs", "exit_2")
-    a.str_uoff(0, SP, 376)      # in_ptr
+    a.str_uoff(0, SP, 376)      # in_ptr (private anonymous RAM buffer)
     a.mov(23, 0)                # x23 = in_ptr
+
+    # Read entire input file into private RAM buffer via read() loop (zero TOCTOU / SIGBUS!)
+    a.mov_imm64(26, 0)          # got = 0
+    a.label("read_in_loop")
+    a.cmp_reg(26, 22)
+    a.b_cond("hs", "read_in_done")
+    a.mov(0, 21)                # fd_in
+    a.add_reg(1, 23, 26)        # in_ptr + got
+    a.sub_reg(2, 22, 26)        # in_size - got
+    a.mov_imm64(16, 3)          # SYS_read
+    a.svc(0x80)
+    a.b_cond("cc", "read_in_ok")
+    a.cmp_imm(0, 4)             # EINTR?
+    a.b_cond("eq", "read_in_loop")
+    a.b("exit_2")
+    a.label("read_in_ok")
+    a.cbz(0, "exit_2")          # premature EOF (concurrent truncation)
+    a.add_reg(26, 26, 0)
+    a.b("read_in_loop")
+    a.label("read_in_done")
 
     # ---- Validate 64-byte header ----
     a.ldr_uoff(0, 23, 0)
@@ -1675,19 +2319,23 @@ def emit_main_program(a: Asm) -> None:
     a.bl("validate_header_doubles")
 
     # Validate n_wells descriptors (16 B each: u32 off, u32 n_obs, f64 scale_days)
+    # Enforce exact contiguous non-overlapping partition of [0, total_obs)
     a.add_imm(7, 23, 64)            # desc_ptr
     a.mov_imm64(8, 0)               # w = 0
+    a.mov_imm64(6, 0)               # running_off = 0
     a.label("val_m0_desc")
     a.cmp_reg(8, 1)
-    a.b_cond("ge", "val_m0_obs")
+    a.b_cond("ge", "val_m0_desc_done")
     a.lsl_imm(9, 8, 4)
     a.add_reg(10, 7, 9)
     a.ldr_uoff(11, 10, 0, size=4)   # obs_off
     a.ldr_uoff(12, 10, 4, size=4)   # n_obs
     a.cmp_imm(12, 4)
     a.b_cond("lt", "exit_4")
-    a.add_reg(13, 11, 12)           # 64-bit sum, cannot overflow u32+u32
-    a.cmp_reg(13, 2)                # <= total_obs
+    a.cmp_reg(11, 6)                # obs_off == running_off (no overlap / no gap!)
+    a.b_cond("ne", "exit_4")
+    a.add_reg(6, 6, 12)             # running_off += n_obs
+    a.cmp_reg(6, 2)                 # <= total_obs
     a.b_cond("hi", "exit_4")
     a.ldr_uoff(14, 10, 8)           # scale_days bits
     a.and_reg(15, 14, 27)
@@ -1698,6 +2346,10 @@ def emit_main_program(a: Asm) -> None:
     a.b_cond("le", "exit_5")
     a.add_imm(8, 8, 1)
     a.b("val_m0_desc")
+
+    a.label("val_m0_desc_done")
+    a.cmp_reg(6, 2)                 # running_off == total_obs (complete coverage!)
+    a.b_cond("ne", "exit_4")
 
     a.label("val_m0_obs")
     # t_base = in_ptr + 64 + n_wells*16; q_base = t_base + total_obs*8
@@ -1740,19 +2392,23 @@ def emit_main_program(a: Asm) -> None:
     a.bl("validate_header_doubles")
 
     # Validate n_wells mode1 descriptors (40 B: u32 off, u32 n_obs, f64 qi, Di, b, scale)
+    # Enforce exact contiguous non-overlapping partition of [0, total_obs)
     a.add_imm(7, 23, 64)
     a.mov_imm64(8, 0)
     a.mov_imm64(5, 40)
+    a.mov_imm64(6, 0)               # running_off = 0
     a.label("val_m1_desc")
     a.cmp_reg(8, 1)
-    a.b_cond("ge", "val_m1_obs")
+    a.b_cond("ge", "val_m1_desc_done")
     a.mul(9, 8, 5)
     a.add_reg(10, 7, 9)
     a.ldr_uoff(11, 10, 0, size=4)
     a.ldr_uoff(12, 10, 4, size=4)
     a.cbz(12, "exit_4")
-    a.add_reg(13, 11, 12)
-    a.cmp_reg(13, 2)
+    a.cmp_reg(11, 6)
+    a.b_cond("ne", "exit_4")
+    a.add_reg(6, 6, 12)
+    a.cmp_reg(6, 2)
     a.b_cond("hi", "exit_4")
     # Check qi > 0, Di > 0, b >= 0, scale > 0 and all finite
     for off_f, strict_pos in ((8, True), (16, True), (24, False), (32, True)):
@@ -1765,6 +2421,10 @@ def emit_main_program(a: Asm) -> None:
         a.b_cond("le" if strict_pos else "lt", "exit_5")
     a.add_imm(8, 8, 1)
     a.b("val_m1_desc")
+
+    a.label("val_m1_desc_done")
+    a.cmp_reg(6, 2)
+    a.b_cond("ne", "exit_4")
 
     a.label("val_m1_obs")
     a.mov_imm64(5, 40)
@@ -1828,6 +2488,21 @@ def emit_main_program(a: Asm) -> None:
     a.b_cond("cs", "exit_7")
     a.str_uoff(0, SP, 400)          # out_ptr
     a.mov(25, 0)                    # x25 = out_ptr
+
+    # Zero-fill & pre-touch entire output mapping BEFORE starting timer (matches C memset!)
+    a.mov(0, 25)
+    a.ldr_uoff(1, SP, 408)
+    a.cmp_imm(1, 16)
+    a.b_cond("lt", "zf_tail")
+    a.label("zf_loop")
+    a.stp_post(XZR, XZR, 0, 16)
+    a.sub_imm(1, 1, 16)
+    a.cmp_imm(1, 16)
+    a.b_cond("ge", "zf_loop")
+    a.label("zf_tail")
+    a.cbz(1, "zf_done")
+    a.str_uoff(XZR, 0, 0)
+    a.label("zf_done")
 
     # Zero summary counters
     a.str_uoff(XZR, SP, 472)        # total_iters
@@ -2150,7 +2825,7 @@ def emit_main_program(a: Asm) -> None:
     a.ldr_uoff(6, SP, 160 + 472); a.add_reg(6, 6, 0); a.str_uoff(6, SP, 160 + 472)
     a.ldr_d(6, SP, 80)              # best_sse
     a.fcmp_d(3, 6)
-    a.b_cond("ge", "m0_start3")
+    a.b_cond("pl", "m0_start3")     # pl => s2 >= best_sse OR NaN -> skip
     a.str_d(0, SP, 56); a.str_d(1, SP, 64); a.str_d(2, SP, 72); a.str_d(3, SP, 80)
     a.str_uoff(0, SP, 88); a.str_uoff(1, SP, 96)
 
@@ -2167,7 +2842,7 @@ def emit_main_program(a: Asm) -> None:
     a.ldr_uoff(6, SP, 160 + 472); a.add_reg(6, 6, 0); a.str_uoff(6, SP, 160 + 472)
     a.ldr_d(6, SP, 80)
     a.fcmp_d(3, 6)
-    a.b_cond("ge", "m0_ms_chk")
+    a.b_cond("pl", "m0_ms_chk")     # pl => s2 >= best_sse OR NaN -> skip
     a.str_d(0, SP, 56); a.str_d(1, SP, 64); a.str_d(2, SP, 72); a.str_d(3, SP, 80)
     a.str_uoff(0, SP, 88); a.str_uoff(1, SP, 96)
 
@@ -2304,15 +2979,35 @@ def emit_main_program(a: Asm) -> None:
     a.add_imm(SP, SP, 160)
 
     # =========================================================================
-    # End Timing, Write Output Header, Cleanup, Exit(0)
+    # Post-Compute IEEE-754 0x7FF Output Finiteness Guard, Timing, Header & Checked Cleanup
     # =========================================================================
     a.label("compute_done")
+    # Scan EVERY FP64 word in [out_ptr + 64 .. out_ptr + out_size) for NaN / +-Inf (exp == 0x7FF)
+    a.ldr_uoff(25, SP, 400)         # out_ptr
+    a.add_imm(0, 25, 64)            # scan ptr
+    a.ldr_uoff(1, SP, 408)          # out_size
+    a.sub_imm(1, 1, 64)             # payload bytes
+    a.mov_imm64(27, 0x7FF0000000000000)
+    a.mov_imm64(26, 0)              # exit rc = 0 (set to 7 on any NaN/Inf or cleanup error)
+    a.cbz(1, "chk_out_done")
+    a.label("chk_out_loop")
+    a.ldr_uoff(2, 0, 0)
+    a.and_reg(3, 2, 27)
+    a.cmp_reg(3, 27)
+    a.b_cond("eq", "chk_out_nonfinite")
+    a.add_imm(0, 0, 8)
+    a.sub_imm(1, 1, 8)
+    a.cbnz(1, "chk_out_loop")
+    a.b("chk_out_done")
+    a.label("chk_out_nonfinite")
+    a.mov_imm64(26, 7)
+
+    a.label("chk_out_done")
     a.isb()
     a.mrs_cntvct(0)
     a.ldr_uoff(1, SP, 464)
     a.sub_reg(0, 0, 1)              # elapsed ticks
 
-    a.ldr_uoff(25, SP, 400)         # out_ptr
     a.mov_imm64(1, struct.unpack("<Q", b"ARPSOUT1")[0])
     a.str_uoff(1, 25, 0)            # magic
     a.mov_imm64(1, 1)
@@ -2339,14 +3034,16 @@ def emit_main_program(a: Asm) -> None:
     a.ldr_uoff(2, SP, 496)
     a.str_uoff(2, 25, 56)           # n_switched
 
-    # munmap(out_ptr, out_size)
+    # Checked munmap & close (any failure sets exit code 7!)
     a.mov(0, 25); a.ldr_uoff(1, SP, 408); a.mov_imm64(16, 73); a.svc(0x80)
-    # munmap(in_ptr, in_size)
+    a.b_cond("cc", "um1_ok"); a.mov_imm64(26, 7); a.label("um1_ok")
     a.ldr_uoff(0, SP, 376); a.ldr_uoff(1, SP, 384); a.mov_imm64(16, 73); a.svc(0x80)
-    # close(fd_out), close(fd_in)
+    a.b_cond("cc", "um2_ok"); a.mov_imm64(26, 7); a.label("um2_ok")
     a.ldr_uoff(0, SP, 392); a.mov_imm64(16, 6); a.svc(0x80)
+    a.b_cond("cc", "cl1_ok"); a.mov_imm64(26, 7); a.label("cl1_ok")
     a.ldr_uoff(0, SP, 368); a.mov_imm64(16, 6); a.svc(0x80)
-    a.mov_imm64(0, 0)
+    a.b_cond("cc", "cl2_ok"); a.mov_imm64(26, 7); a.label("cl2_ok")
+    a.mov(0, 26)
     a.b("sys_exit")
 
     # ---- Validation Helpers ----
@@ -2413,6 +3110,7 @@ def build_macho() -> Path:
     emit_eval_normals(a)
     emit_eval_sse_only(a)
     emit_chol_solve(a)
+    emit_kkt_mask_and_cos(a)
     emit_lm_solve(a)
     emit_compute_eur(a)
     emit_compute_se(a)
