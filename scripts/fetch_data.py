@@ -512,7 +512,7 @@ def fetch_and_build(force_download: bool = False) -> None:
     print(f"  Binary input: {in_bin.stat().st_size:,} B, Panel CSV.GZ: {panel_gz.stat().st_size:,} B")
 
 
-def verify_manifest() -> int:
+def verify_manifest(require_raw: bool = False) -> int:
     if not MANIFEST_PATH.exists():
         print(f"FAIL: missing manifest {MANIFEST_PATH}", file=sys.stderr)
         return 1
@@ -565,29 +565,43 @@ def verify_manifest() -> int:
             )
             return 1
 
+    # Always validate exact 10 upstream_raw_archives pin metadata; verify zip bytes on disk
+    # whenever --require-raw is set or gitignored data/raw/ is present locally.
+    check_raw_disk = require_raw or RAW_DIR.exists()
     for rel in sorted(EXPECTED_RAW_ARCHIVES):
         info = raw_archives[rel]
-        p = ROOT / rel
-        if not p.exists():
-            print(f"FAIL: missing pinned raw archive {rel}", file=sys.stderr)
-            return 1
         expected_sha = info.get("sha256", "")
         expected_bytes = info.get("bytes", -1)
-        actual_sha = sha256_file(p)
-        actual_bytes = p.stat().st_size
-        if not expected_sha or actual_sha != expected_sha or actual_bytes != expected_bytes:
-            print(
-                f"FAIL: raw archive mismatch for {rel}: "
-                f"expected ({expected_sha[:12]}..., {expected_bytes} B), "
-                f"got ({actual_sha[:12]}..., {actual_bytes} B)",
-                file=sys.stderr,
-            )
+        if not isinstance(expected_sha, str) or len(expected_sha) != 64 or not isinstance(expected_bytes, int) or expected_bytes <= 0:
+            print(f"FAIL: invalid manifest pin metadata for raw archive {rel}", file=sys.stderr)
             return 1
+        if check_raw_disk:
+            p = ROOT / rel
+            if not p.exists():
+                print(f"FAIL: missing pinned raw archive {rel}", file=sys.stderr)
+                return 1
+            actual_sha = sha256_file(p)
+            actual_bytes = p.stat().st_size
+            if actual_sha != expected_sha or actual_bytes != expected_bytes:
+                print(
+                    f"FAIL: raw archive mismatch for {rel}: "
+                    f"expected ({expected_sha[:12]}..., {expected_bytes} B), "
+                    f"got ({actual_sha[:12]}..., {actual_bytes} B)",
+                    file=sys.stderr,
+                )
+                return 1
 
-    print(
-        f"PASS: verified exact {len(EXPECTED_PINNED_FILES)} pinned files + "
-        f"{len(EXPECTED_RAW_ARCHIVES)} raw BSEE archives against {MANIFEST_PATH.name}"
-    )
+    if check_raw_disk:
+        print(
+            f"PASS: verified exact {len(EXPECTED_PINNED_FILES)} pinned files + "
+            f"{len(EXPECTED_RAW_ARCHIVES)} raw BSEE archives on disk against {MANIFEST_PATH.name}"
+        )
+    else:
+        print(
+            f"PASS: verified exact {len(EXPECTED_PINNED_FILES)} committed files on disk + "
+            f"{len(EXPECTED_RAW_ARCHIVES)} pinned raw BSEE archive hashes in {MANIFEST_PATH.name} "
+            "(gitignored data/raw/ absent in clone; use --fetch / --require-raw to verify raw zips)"
+        )
     return 0
 
 
@@ -597,12 +611,13 @@ def main() -> int:
     group.add_argument("--verify", action="store_true", help="Read-only SHA-256 verification against data/manifest.json (default)")
     group.add_argument("--fetch", action="store_true", help="Download (if missing) and rebuild derived files + manifest.json")
     parser.add_argument("--force", action="store_true", help="Re-download raw files even if present (with --fetch)")
+    parser.add_argument("--require-raw", action="store_true", help="Fail closed if gitignored data/raw/*.zip archives are absent on disk")
     args = parser.parse_args()
 
     if args.fetch:
         fetch_and_build(force_download=args.force)
-        return verify_manifest()
-    return verify_manifest()
+        return verify_manifest(require_raw=True)
+    return verify_manifest(require_raw=args.require_raw)
 
 
 if __name__ == "__main__":

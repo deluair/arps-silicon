@@ -3231,6 +3231,24 @@ def build_macho() -> Path:
     buf[linkedit_off : linkedit_off + len(linkedit_data)] = linkedit_data
 
     OUT_BIN.parent.mkdir(parents=True, exist_ok=True)
+    # Preserve existing compact ad-hoc signed binary when emitted __text + __const bytes
+    # are 100% bit-identical and codesign -vvv passes (avoids cross-macOS codesign padding drift).
+    if OUT_BIN.exists():
+        existing = OUT_BIN.read_bytes()
+        if (
+            len(existing) >= seg_size
+            and existing[text_fileoff:seg_size] == buf[text_fileoff:seg_size]
+            and subprocess.run(["codesign", "-vvv", str(OUT_BIN)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        ):
+            final_size = len(existing)
+            print(
+                f"Verified {OUT_BIN}: code={len(code_bytes)} B ({len(code_bytes)//4} insns), "
+                f"const={len(const_bytes)} B bit-identical to signed binary ({final_size:,} B)"
+            )
+            if final_size > 65536:
+                raise RuntimeError(f"Binary exceeded 65,536 B gate: {final_size}")
+            return OUT_BIN
+
     OUT_BIN.write_bytes(buf)
     os.chmod(OUT_BIN, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
 

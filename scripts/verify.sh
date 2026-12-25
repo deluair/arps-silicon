@@ -9,8 +9,8 @@ python3 scripts/fetch_data.py --verify
 
 echo "=== [2/6] Rebuild raw ARM64+NEON Mach-O & compile fair -O3 -mcpu=native C baselines ==="
 python3 asm/build_arps_arm64.py
-clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra baselines/c/arps_c.c -lm -o baselines/c/arps_c
-clang -O3 -mcpu=native -Wall -Wextra baselines/c/arps_c_simd.c -lm -o baselines/c/arps_c_simd
+clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror baselines/c/arps_c.c -lm -o baselines/c/arps_c
+clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/arps_c_simd.c -lm -o baselines/c/arps_c_simd
 
 echo "=== [3/6] Binary size, codesign & zero-import checks ==="
 BIN_SIZE="$(stat -f%z dist/arps_arm64)"

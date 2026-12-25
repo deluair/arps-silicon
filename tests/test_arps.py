@@ -102,10 +102,9 @@ def test_binary_hardened_gates() -> dict:
         mnem, ops = parts[2].strip(), parts[3].strip()
         if re.search(r"\bsp\b", ops) and not (mnem in ("add", "sub", "mov") or "[sp" in ops):
             sp_bad.append(ln)
-        if re.search(r"\b[xw]zr\b", ops):
+        if re.search(r"\b[xw]zr\b", ops) and (re.search(r"\[\s*[xw]zr\b", ops) or mnem not in valid_zr_mnems):
             # XZR/WZR must never appear as a memory base address [xzr...] or outside valid zero-reg mnemonics
-            if re.search(r"\[\s*[xw]zr\b", ops) or mnem not in valid_zr_mnems:
-                zr_bad.append(ln)
+            zr_bad.append(ln)
     assert not sp_bad, f"Suspicious SP usage: {sp_bad[:5]}"
     assert not zr_bad, f"Suspicious XZR/WZR usage: {zr_bad[:5]}"
 
@@ -673,12 +672,22 @@ def test_manifest_fail_closed() -> None:
         r2 = subprocess.run([sys.executable, str(td_p / "scripts" / "fetch_data.py")], check=False, capture_output=True, text=True)
         assert r2.returncode == 1, f"Partial manifest (omitted files/archives) did not fail closed (rc={r2.returncode})"
 
-        # 3. Full manifest keys but missing raw archive on disk -> rc == 1
+        # 3a. Full manifest keys + --require-raw with missing raw archives on disk -> rc == 1
         for rel in real_manifest["files"]:
             shutil.copy2(ROOT / rel, td_p / rel)
         (td_p / "data" / "manifest.json").write_text(json.dumps(real_manifest), encoding="utf-8")
-        r3 = subprocess.run([sys.executable, str(td_p / "scripts" / "fetch_data.py")], check=False, capture_output=True, text=True)
-        assert r3.returncode == 1, f"Missing raw archives on disk did not fail closed (rc={r3.returncode})"
+        r3a = subprocess.run(
+            [sys.executable, str(td_p / "scripts" / "fetch_data.py"), "--verify", "--require-raw"],
+            check=False, capture_output=True, text=True,
+        )
+        assert r3a.returncode == 1, f"Missing raw archives with --require-raw did not fail closed (rc={r3a.returncode})"
+
+        # 3b. Partial/corrupted data/raw/ directory on disk (without --require-raw) -> rc == 1
+        (td_p / "data" / "raw").mkdir()
+        (td_p / "data" / "raw" / "ogora2016delimit.zip").write_bytes(b"corrupted")
+        r3b = subprocess.run([sys.executable, str(td_p / "scripts" / "fetch_data.py")], check=False, capture_output=True, text=True)
+        assert r3b.returncode == 1, f"Corrupted/partial data/raw/ did not fail closed (rc={r3b.returncode})"
+        shutil.rmtree(td_p / "data" / "raw")
 
         # 4. Extra unlisted file key -> rc == 1
         extra_m = json.loads(json.dumps(real_manifest))

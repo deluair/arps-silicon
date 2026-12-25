@@ -138,6 +138,56 @@
       "arm64_vs_scalar_c": 1.69,
       "arm64_vs_scipy_trf": 146.5,
       "neon_c_vs_scalar_c": 1.34
+    },
+    "fair_c_reaudit": {
+      "audit_track": "Track 5 — Live Algorithmic Baseline Re-Audit of Silicon Clear Wins",
+      "verdict": "RECLASSIFIED_PARITY",
+      "reclassified_tier": "LLVM_WINS",
+      "handicap_category": "ALGORITHMIC_UNROLL_ILP_AND_MASK_ASYMMETRY",
+      "compiler_flag_defect": false,
+      "root_cause": "Original baselines/c/arps_c_simd.c ran 1x-unrolled (2 obs/iter) eval_normals and eval_sse_only with a per-iteration 'if (k + 1 < n_obs)' branch + 4 vmask vector multiplies and 2^54 subnormal normalization inside ln(1+z) even though 1+b*Di*t >= 1.0 always. Matching ASM's 2x-unrolled (4 obs/iter) eval_normals, 3x-unrolled (6 obs/iter) eval_sse_only, normal-domain neon_ln_ge1_2d(), restrict pointers, and out-of-loop branchless tail handling in strict IEEE-754 -O3 -mcpu=native C beats hand-emitted ARM64.",
+      "m5_max_track5": {
+        "host": "Apple M5 Max (18 cores: 12P+6E, arm64-apple-darwin27.3.0)",
+        "compiler": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+        "flags": "clang -O3 -mcpu=native -Wall -Wextra (strict IEEE-754; zero -ffast-math; zero inline compute asm)",
+        "reps": 7,
+        "arm64_median_ms": 105.9216,
+        "orig_c_simd_median_ms": 133.5664,
+        "fair_c_median_ms": 97.3244,
+        "live_orig_ratio": 1.261,
+        "live_fair_ratio": 0.9188,
+        "live_fair_wall_ratio": 0.9236,
+        "parity_fair_vs_arm64": {
+          "n_doubles": 62856,
+          "int_fields_exact": true,
+          "nan_mismatch": 0,
+          "max_abs_diff": 43.144340727478266,
+          "max_rel_diff": 1.0,
+          "qi_max_abs": 0.000744,
+          "b_max_abs": 2.37e-06,
+          "eur_h_max_abs": 17.84,
+          "eur_i_max_abs": 43.14
+        }
+      },
+      "m4_post_remediation_shipped": {
+        "host": "Apple M4 (arm64-apple-darwin25.6.0)",
+        "compiler": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+        "flags": "clang -O3 -mcpu=native -Wall -Wextra -Werror",
+        "reps": 9,
+        "arm64_median_ms": 131.135,
+        "orig_c_simd_median_ms": 177.296,
+        "fair_c_simd_median_ms": 128.622,
+        "scalar_c_median_ms": 228.264,
+        "live_orig_ratio": 1.352,
+        "live_fair_ratio": 0.9808,
+        "parity_fair_vs_arm64": {
+          "n_converged_both": 2609,
+          "conv_med_rel": 0.0,
+          "conv_p95_rel": 9.768e-10,
+          "bit_exact_wells_cols_0_19": 760,
+          "max_abs_diff": 43.144344
+        }
+      }
     }
   },
   "empirical_analytics": {
